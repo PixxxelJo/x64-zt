@@ -659,6 +659,8 @@ namespace zonetool::t7
 				overrides += "r_EVCompGrayReference \"0.26\"\n";
 				overrides += "tonemapGrainStrength \"0\"\n";
 				overrides += "veilStrength \"0.04\"\n";
+				overrides += "r_ssaoStrength \"0.45\"\n";
+				overrides += "sunshadowSoftness \"0.5\"\n";
 
 				if (gfx_world && gfx_world->worldFogVolumes && gfx_world->worldFogVolumeCount > 0)
 				{
@@ -714,11 +716,12 @@ namespace zonetool::t7
 							sun_dir[2] = sun.dir[2];
 						}
 						const auto sky_size = bank.worldfogskysize > 1000.0f ? bank.worldfogskysize : 65000.0f;
-						const auto fog_start = std::max(bank.basedist, 512.0f);
-						const auto fog_density = std::clamp(sky_size / std::max(2.5f * bank.atmospherefogdensity, 0.1f), 4000.0f, 70000.0f);
+						const auto fog_start = std::max(bank.atmospherehazebasedist, 0.0f);
+						const auto scale_dist = bank.atmospherehazefadedist > 100.0f ? bank.atmospherehazefadedist : (sky_size * 0.125f);
+						const auto fog_density = std::clamp(scale_dist / std::max(bank.atmospherefogdensity, 0.1f), 2500.0f, 30000.0f);
 						const auto fog_opacity = std::clamp(bank.atmosphereextinctionstrength * 0.85f, 0.0f, 0.85f);
-						const auto fog_intensity = std::clamp(sun_luma * 0.059683f * std::max(bank.atmosphereinscatterstrength, 1.0f) * 0.5f, 0.05f, 50.0f);
-						const auto haze_mix = bank.atmospherehazedensity > 0.0f ? 0.35f : 0.0f;
+						const auto fog_intensity = std::clamp(sun_luma * 0.059683f * std::max(bank.atmosphereinscatterstrength, 1.0f) * 0.75f, 0.05f, 50.0f);
+						const auto haze_mix = bank.atmospherehazedensity > 0.0f ? 0.20f : 0.0f;
 						float col_srgb[3];
 						float sun_srgb[3];
 						for (auto c = 0; c < 3; c++)
@@ -735,7 +738,7 @@ namespace zonetool::t7
 						if (bank.atmospherehazedensity > 0.0f)
 						{
 							const auto sun_fog_intensity = std::clamp(fog_intensity * 1.5f, 0.05f, 50.0f);
-							const auto sun_fog_density = std::clamp(fog_density * 1.25f, 4000.0f, 70000.0f);
+							const auto sun_fog_density = std::clamp(fog_density * 1.25f, 2500.0f, 40000.0f);
 							overrides += std::format("fogSunDensity \"{:.3f}\"\n", sun_fog_density);
 							overrides += std::format("fogSunColor \"{:.4f} {:.4f} {:.4f}\"\n", sun_srgb[0], sun_srgb[1], sun_srgb[2]);
 							overrides += std::format("fogSunColorIntensity \"{:.4f}\"\n", sun_fog_intensity);

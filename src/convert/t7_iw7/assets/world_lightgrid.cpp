@@ -205,7 +205,14 @@ namespace zonetool::t7
 			{
 				float samples[56][3];
 				lighting.diffuse(lighting.volume_at(p), p, lightgrid_sh::grid_basis_dirs, 56, samples);
-				lightgrid_probes::project_sh(samples, lightgrid_sh::grid_basis_dirs, 56, map::bo3_light_scale, out.data());
+				lightgrid_probes::project_sh(samples, lightgrid_sh::grid_basis_dirs, 56, map::bo3_light_scale * 1.15f, out.data());
+				for (auto ch = 0; ch < 3; ch++)
+				{
+					for (auto k = 1; k <= 3; k++)
+					{
+						out[ch * 9 + k] *= 1.30f;
+					}
+				}
 				out[27] = sun_visibility;
 			}
 

@@ -202,7 +202,7 @@ namespace zonetool::t7
 					const auto is_spot = src.type == LIGHT_TYPE_SPOT;
 					dst.type = is_spot ? zonetool::iw7::GFX_LIGHT_TYPE_SPOT : zonetool::iw7::GFX_LIGHT_TYPE_OMNI;
 
-					dst.canUseShadowMap = src.shadowQuality != SHADOW_QUALITY_NONE
+					dst.canUseShadowMap = is_spot && src.shadowQuality != SHADOW_QUALITY_NONE
 						&& src.shadowQuality != SHADOW_QUALITY_INVALID;
 					dst.needsDynamicShadows = dst.canUseShadowMap && src.shadowUpdate != SHADOW_UPDATE_NEVER;
 					dst.isVolumetric = src.volumetric;
@@ -217,10 +217,9 @@ namespace zonetool::t7
 					const auto inner = equal_area_radius(edges.inner_x, edges.inner_y, src.roundness);
 					const auto outer = equal_area_radius(edges.outer_x, edges.outer_y, src.roundness);
 
-					dst.bulbRadius = std::clamp(src.bulbRadius, 1.0f, 4.0f);
-					dst.bulbLength[0] = src.bulbDirAndLength[0] * src.bulbDirAndLength[3];
-					dst.bulbLength[1] = src.bulbDirAndLength[1] * src.bulbDirAndLength[3];
-					dst.bulbLength[2] = src.bulbDirAndLength[2] * src.bulbDirAndLength[3];
+					dst.bulbLength[0] = src.bulbDirAndLength[0] * (src.bulbDirAndLength[3] * 0.5f);
+					dst.bulbLength[1] = src.bulbDirAndLength[1] * (src.bulbDirAndLength[3] * 0.5f);
+					dst.bulbLength[2] = src.bulbDirAndLength[2] * (src.bulbDirAndLength[3] * 0.5f);
 
 					for (auto c = 0; c < 3; c++)
 					{
@@ -234,7 +233,7 @@ namespace zonetool::t7
 					}
 
 					const auto shift_cut_on = is_spot && src.cut_off > src.cut_on + 1.0f // BO3 spots evaluate 0 before cut_on: origin advanced to cut_on, color scaled
-						&& src.cut_on >= 0.45f * src.cut_off;
+						&& src.cut_on >= 20.0f && src.cut_on >= 0.20f * src.cut_off;
 					const auto effective_cut_off = shift_cut_on ? (src.cut_off - src.cut_on) : src.cut_off;
 
 					if (shift_cut_on)
@@ -245,24 +244,27 @@ namespace zonetool::t7
 						}
 						const auto foot_scale = static_cast<double>(src.cut_off) / static_cast<double>(effective_cut_off);
 						const auto shifted_tan = tan_edge * foot_scale;
-						dst.cosHalfFovOuter = std::max(cone_cos(outer, shifted_tan), 0.25f);
-						dst.cosHalfFovInner = std::max(cone_cos(inner, shifted_tan), dst.cosHalfFovOuter);
+						dst.cosHalfFovOuter = std::clamp(cone_cos(outer, shifted_tan), 0.25f, 0.997f);
+						dst.cosHalfFovInner = std::clamp(cone_cos(inner, shifted_tan), dst.cosHalfFovOuter + 0.002f, 0.9999f);
 					}
 					else
 					{
-						dst.cosHalfFovOuter = cone_cos(outer, tan_edge);
-						dst.cosHalfFovInner = std::max(cone_cos(inner, tan_edge), dst.cosHalfFovOuter);
+						dst.cosHalfFovOuter = std::min(cone_cos(outer, tan_edge), 0.997f);
+						dst.cosHalfFovInner = std::clamp(cone_cos(inner, tan_edge), dst.cosHalfFovOuter + 0.002f, 0.9999f);
 					}
 
 					const auto d_mid_bo3 = std::max(12.0f, 0.5f * (src.cut_on + src.cut_off));
 					const auto d_att_eff = std::min(src.dAttenuation, d_mid_bo3);
 					auto power_scale = d_att_eff * d_att_eff * cookie_scale;
+					auto effective_bulb = d_att_eff;
 					if (shift_cut_on)
 					{
 						const auto d_mid_iw7 = std::max(6.0f, 0.5f * effective_cut_off);
 						const auto ratio = d_mid_iw7 / d_mid_bo3;
 						power_scale *= ratio * ratio;
+						effective_bulb *= ratio;
 					}
+					dst.bulbRadius = std::clamp(std::max(src.bulbRadius, effective_bulb), 1.0f, 12.0f);
 					for (auto c = 0; c < 3; c++)
 					{
 						dst.color[c] = src._color[c] * src.exploderFade * power_scale * map::bo3_light_scale;
@@ -350,9 +352,10 @@ namespace zonetool::t7
 					dst.dir[2] = std::sin(pitch);
 					normalize(dst.dir);
 
+					constexpr auto sun_diffuse_brdf_balance = 0.72f;
 					for (auto c = 0; c < 3; c++)
 					{
-						dst.color[c] = sun->color[c] * sun->intensity * map::bo3_light_scale;
+						dst.color[c] = sun->color[c] * sun->intensity * map::bo3_light_scale * sun_diffuse_brdf_balance;
 					}
 				}
 			}
@@ -540,7 +543,7 @@ namespace zonetool::t7
 					const auto t7_index = kept[k];
 					const auto& src_light = asset->primaryLights[t7_index];
 					auto cookie_scale = 1.0f;
-					if (src_light.cookieIndex > 0 && !flickers(t7_index))
+					if (src_light.cookieIndex > 0)
 					{
 						const auto slice = static_cast<std::size_t>(src_light.cookieIndex - 1);
 						if (slice < cookie_mean.size())

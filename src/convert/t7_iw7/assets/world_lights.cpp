@@ -17,9 +17,9 @@ namespace zonetool::t7
 		namespace
 		{
 			constexpr float pi = 3.14159265358979f;
-			constexpr unsigned int proxy_segments = 8;
+			constexpr unsigned int proxy_segments = 12;
 			constexpr unsigned int spot_rings = 3;
-			constexpr unsigned int omni_rings = 5;
+			constexpr unsigned int omni_rings = 7;
 			constexpr float wide_spot_cutoff = 1.3962634f;
 			constexpr float proxy_margin = 1.20f;
 			constexpr float view_frustum_near_fraction = 0.01f;
@@ -48,6 +48,15 @@ namespace zonetool::t7
 					}
 				}
 				return v;
+			}
+
+			std::uint32_t pack_normal_10_10_10_2(const vec3& n)
+			{
+				const auto enc = [](const float c) -> std::uint32_t
+				{
+					return static_cast<std::uint32_t>(std::lround(std::clamp(c * 0.5f + 0.5f, 0.0f, 1.0f) * 1023.0f)) & 0x3FFu;
+				};
+				return enc(n[0]) | (enc(n[1]) << 10) | (enc(n[2]) << 20) | (3u << 30);
 			}
 
 			struct proxy
@@ -449,7 +458,13 @@ namespace zonetool::t7
 				l.hull_max = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
 				for (auto v = 0u; v < p.vertices.size(); v++)
 				{
-					std::memcpy(&dest.vertices[32 * v], p.vertices[v].data(), sizeof(float) * 3);
+					auto* dst_v = &dest.vertices[32 * v];
+					const float pos4[4] = { p.vertices[v][0], p.vertices[v][1], p.vertices[v][2], 1.0f };
+					std::memcpy(dst_v, pos4, sizeof(pos4));
+					const float out_dir[3] = { p.vertices[v][0] - src.origin[0], p.vertices[v][1] - src.origin[1], p.vertices[v][2] - src.origin[2] };
+					const auto normal = dot(out_dir, out_dir) < 1e-6f ? vec3{ -l.axis[0], -l.axis[1], -l.axis[2] } : normalized({ out_dir[0], out_dir[1], out_dir[2] });
+					const auto packed_normal = pack_normal_10_10_10_2(normal);
+					std::memcpy(dst_v + 28, &packed_normal, sizeof(packed_normal));
 					for (auto k = 0; k < 3; k++)
 					{
 						l.hull_min[k] = std::min(l.hull_min[k], p.vertices[v][k]);
