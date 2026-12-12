@@ -431,11 +431,13 @@ namespace zonetool::h1
 
 						if (shaderArg.type == MTL_ARG_LITERAL_CONST)
 						{
+							auto* literal_const = mem->allocate<float>(4);
 							for (auto i = 0; i < 4; i++)
 							{
-								shaderArg.u.literalConst[i] =
+								literal_const[i] =
 									arg_json["literalConst"][i].get<float>();
 							}
+							shaderArg.u.literalConst = literal_const;
 						}
 						else if (shaderArg.type == MTL_ARG_CODE_CONST)
 						{
