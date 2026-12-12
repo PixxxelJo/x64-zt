@@ -1108,6 +1108,33 @@ namespace zonetool::iw5::converter::iw7
 				return name;
 			}
 
+			std::string dump_normal_as_detail(zonetool::iw5::GfxImage* detail)
+			{
+				if (!detail || detail->semantic != zonetool::iw5::TS_NORMAL_MAP)
+				{
+					return {};
+				}
+
+				auto is_new = false;
+				auto& name = built_image("detail", detail, nullptr, is_new);
+				if (!is_new)
+				{
+					return name;
+				}
+
+				utils::memory::allocator allocator;
+				const auto converted = gfx_image::convert(detail, zonetool::iw5::TS_DETAIL_MAP, allocator);
+				if (!converted)
+				{
+					return name;
+				}
+
+				name = utils::string::va("%s_detail", detail->name.get());
+				converted->name = allocator.duplicate_string(name);
+				iw7_types::gfx_image::dump(converted);
+				return name;
+			}
+
 			struct required_slot
 			{
 				const char* image;
@@ -1427,6 +1454,7 @@ namespace zonetool::iw5::converter::iw7
 			const auto is_lit_techset = iw7_techset.find("_l_sm_") != std::string::npos;
 			const auto is_unlit_techset = iw7_techset.find("_unlit_") != std::string::npos;
 			const auto has_detail_map = iw7_techset.find("d0") != std::string::npos;
+			const auto normal_as_detail = has_detail_map ? dump_normal_as_detail(detail) : ""s;
 			const auto has_falloff = iw7_techset.find("falloff") != std::string::npos;
 			const auto has_ua = iw7_techset.find("_ua") != std::string::npos;
 			const auto has_flag = iw7_techset.find("_flag_") != std::string::npos;
@@ -1547,6 +1575,10 @@ namespace zonetool::iw5::converter::iw7
 				else if (texture.nameHash == slot_hash_spec && !unpacked_sg.empty())
 				{
 					image_name = unpacked_sg;
+				}
+				else if (texture.nameHash == slot_hash_detail && !normal_as_detail.empty())
+				{
+					image_name = normal_as_detail;
 				}
 
 				ordered_json image;

@@ -30,8 +30,32 @@ namespace zonetool::iw5::converter::iw7
 			float maxs[3];
 		};
 
-		zonetool::iw7::GfxWorld* convert(zonetool::iw5::GfxWorld* asset, utils::memory::allocator& allocator);
-		void dump(zonetool::iw5::GfxWorld* asset);
+		struct sight_brush
+		{
+			std::vector<std::array<float, 4>> planes;
+			float mins[3];
+			float maxs[3];
+		};
+
+		struct sight_triangle
+		{
+			float verts[3][3];
+			float mins[3];
+			float maxs[3];
+		};
+
+		struct world_sight
+		{
+			float bounds_min[3];
+			float bounds_max[3];
+			std::vector<sight_brush> brushes;
+			std::vector<sight_triangle> triangles;
+			std::unordered_map<std::uint64_t, std::vector<unsigned int>> brush_buckets;
+			std::unordered_map<std::uint64_t, std::vector<unsigned int>> triangle_buckets;
+		};
+
+		zonetool::iw7::GfxWorld* convert(zonetool::iw5::GfxWorld* asset, zonetool::iw5::clipMap_t* clipmap, utils::memory::allocator& allocator);
+		void dump(zonetool::iw5::GfxWorld* asset, zonetool::iw5::clipMap_t* clipmap);
 		std::vector<std::string> find_coplanar_alpha_test_materials(zonetool::iw5::GfxWorld* asset);
 	}
 }

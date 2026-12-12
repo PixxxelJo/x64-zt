@@ -25,7 +25,6 @@ namespace zonetool::iw5::converter::iw7
 			namespace source = zonetool::iw5;
 
 			constexpr auto static_model_flag_no_cast_shadow = 0x10;
-			constexpr auto static_model_flag_ground_lighting = 0x20;
 			constexpr auto static_model_flag_lightgrid_lighting = 0x40;
 			constexpr auto static_model_flag_scale_one = 9;
 
@@ -774,19 +773,11 @@ namespace zonetool::iw5::converter::iw7
 					new_instance.sunShadowFlags = sun_light_mask;
 					new_instance.transientZone = 0;
 
-					new_instance.flags = static_cast<unsigned short>(instance.flags);
-					new_instance.flags |= static_model_flag_scale_one;
+					new_instance.flags = static_model_flag_scale_one | static_model_flag_lightgrid_lighting;
 					if (instance.flags & 0x10)
 					{
 						new_instance.flags |= static_model_flag_no_cast_shadow;
 					}
-
-					if (instance.flags & 0x20)
-					{
-						new_instance.flags |= static_model_flag_ground_lighting;
-					}
-
-					new_instance.flags |= static_model_flag_lightgrid_lighting;
 
 					if (has_emissive_material(instance.model.get()))
 					{
@@ -1986,7 +1977,367 @@ namespace zonetool::iw5::converter::iw7
 				}
 			}
 
-			void convert_probe_volume(source::GfxWorld* asset, target::GfxWorld* new_asset, utils::memory::allocator& allocator)
+			void bucket_range(const world_sight& sight, const float* mins, const float* maxs, int* low, int* high)
+			{
+				for (auto axis = 0; axis < 3; axis++)
+				{
+					const auto bounds_low = sight.bounds_min[axis] - 128.0f;
+					const auto bounds_high = sight.bounds_max[axis] + 128.0f;
+					low[axis] = static_cast<int>(std::floor(std::clamp(mins[axis], bounds_low, bounds_high) / 128.0f));
+					high[axis] = static_cast<int>(std::floor(std::clamp(maxs[axis], bounds_low, bounds_high) / 128.0f));
+				}
+			}
+
+			std::uint64_t sight_bucket_key(const int x, const int y, const int z)
+			{
+				return grid_key(x + 0x8000, y + 0x8000, z + 0x8000);
+			}
+
+			void add_to_buckets(const world_sight& sight, std::unordered_map<std::uint64_t, std::vector<unsigned int>>& buckets,
+				const float* mins, const float* maxs, const unsigned int index)
+			{
+				int low[3], high[3];
+				bucket_range(sight, mins, maxs, low, high);
+				for (auto z = low[2]; z <= high[2]; z++)
+				{
+					for (auto y = low[1]; y <= high[1]; y++)
+					{
+						for (auto x = low[0]; x <= high[0]; x++)
+						{
+							buckets[sight_bucket_key(x, y, z)].push_back(index);
+						}
+					}
+				}
+			}
+
+			void mark_leaf_brushes(const source::clipMap_t* clipmap, const int root, std::vector<bool>& visited, std::vector<bool>& marked)
+			{
+				const auto& info = clipmap->info;
+				std::vector<int> stack{root};
+				while (!stack.empty())
+				{
+					const auto index = stack.back();
+					stack.pop_back();
+					if (index < 0 || static_cast<unsigned int>(index) >= info.leafbrushNodesCount || visited[index])
+					{
+						continue;
+					}
+					visited[index] = true;
+
+					const auto& node = info.leafbrushNodes[index];
+					if (node.leafBrushCount > 0)
+					{
+						for (auto i = 0; node.data.leaf.brushes && i < node.leafBrushCount; i++)
+						{
+							const auto brush = node.data.leaf.brushes[i];
+							if (brush < marked.size())
+							{
+								marked[brush] = true;
+							}
+						}
+						continue;
+					}
+
+					if (node.leafBrushCount < 0)
+					{
+						stack.push_back(index + 1);
+					}
+					stack.push_back(index + node.data.children.childOffset[0]);
+					stack.push_back(index + node.data.children.childOffset[1]);
+				}
+			}
+
+			void mark_tree_partitions(const source::clipMap_t* clipmap, const int root, std::vector<bool>& marked)
+			{
+				std::vector<bool> visited(clipmap->aabbTreeCount, false);
+				std::vector<int> stack{root};
+				while (!stack.empty())
+				{
+					const auto index = stack.back();
+					stack.pop_back();
+					if (index < 0 || index >= clipmap->aabbTreeCount || visited[index])
+					{
+						continue;
+					}
+					visited[index] = true;
+
+					const auto& tree = clipmap->aabbTrees[index];
+					if (!tree.childCount)
+					{
+						if (tree.u.partitionIndex >= 0 && tree.u.partitionIndex < clipmap->partitionCount)
+						{
+							marked[tree.u.partitionIndex] = true;
+						}
+						continue;
+					}
+
+					for (auto child = 0; child < tree.childCount; child++)
+					{
+						stack.push_back(tree.u.firstChildIndex + child);
+					}
+				}
+			}
+
+			world_sight build_world_sight(const source::clipMap_t* clipmap, const source::GfxWorld* asset, const float* bounds_min, const float* bounds_max)
+			{
+				world_sight sight;
+				std::memcpy(sight.bounds_min, bounds_min, sizeof(sight.bounds_min));
+				std::memcpy(sight.bounds_max, bounds_max, sizeof(sight.bounds_max));
+				if (!clipmap || !clipmap->cmodels || !clipmap->numSubModels)
+				{
+					return sight;
+				}
+
+				const auto& info = clipmap->info;
+				const auto blocking = zonetool::iw7::PHYSICS_CONTENTS_SOLID | zonetool::iw7::PHYSICS_CONTENTS_CLIPSHOT;
+
+				std::vector<bool> world_brushes(info.numBrushes, false);
+				if (info.leafbrushNodes && clipmap->leafs)
+				{
+					std::vector<bool> visited(info.leafbrushNodesCount, false);
+					for (auto i = 0u; i < clipmap->numLeafs; i++)
+					{
+						mark_leaf_brushes(clipmap, clipmap->leafs[i].leafBrushNode, visited, world_brushes);
+					}
+				}
+
+				for (auto b = 0u; info.brushes && info.brushBounds && info.brushContents && b < info.numBrushes; b++)
+				{
+					if (!world_brushes[b] || !(info.brushContents[b] & blocking))
+					{
+						continue;
+					}
+
+					const auto& brush = info.brushes[b];
+					const auto& bounds = info.brushBounds[b];
+
+					sight_brush out{};
+					for (auto axis = 0; axis < 3; axis++)
+					{
+						out.mins[axis] = bounds.midPoint[axis] - bounds.halfSize[axis];
+						out.maxs[axis] = bounds.midPoint[axis] + bounds.halfSize[axis];
+
+						std::array<float, 4> low_plane{}, high_plane{};
+						low_plane[axis] = -1.0f;
+						low_plane[3] = -out.mins[axis];
+						high_plane[axis] = 1.0f;
+						high_plane[3] = out.maxs[axis];
+						out.planes.push_back(low_plane);
+						out.planes.push_back(high_plane);
+					}
+
+					for (auto i = 0; brush.sides && i < brush.numsides; i++)
+					{
+						if (const auto plane = brush.sides[i].plane.get())
+						{
+							out.planes.push_back({plane->normal[0], plane->normal[1], plane->normal[2], plane->dist});
+						}
+					}
+
+					add_to_buckets(sight, sight.brush_buckets, out.mins, out.maxs, static_cast<unsigned int>(sight.brushes.size()));
+					sight.brushes.emplace_back(std::move(out));
+				}
+
+				if (clipmap->partitions && clipmap->aabbTrees && clipmap->triIndices && clipmap->verts)
+				{
+					std::vector<int> partition_material(clipmap->partitionCount, -1);
+					for (auto i = 0; i < clipmap->aabbTreeCount; i++)
+					{
+						const auto& tree = clipmap->aabbTrees[i];
+						if (!tree.childCount && tree.u.partitionIndex >= 0 && tree.u.partitionIndex < clipmap->partitionCount)
+						{
+							partition_material[tree.u.partitionIndex] = tree.materialIndex;
+						}
+					}
+
+					std::vector<bool> model_partitions(clipmap->partitionCount, false);
+					for (auto m = 1u; m < clipmap->numSubModels; m++)
+					{
+						const auto& leaf = clipmap->cmodels[m].leaf;
+						for (auto i = 0; i < leaf.collAabbCount; i++)
+						{
+							mark_tree_partitions(clipmap, leaf.firstCollAabbIndex + i, model_partitions);
+						}
+					}
+
+					for (auto p = 0; p < clipmap->partitionCount; p++)
+					{
+						const auto material = partition_material[p];
+						const auto contents = material >= 0 && static_cast<unsigned int>(material) < info.numMaterials && info.materials
+							? info.materials[material].contents : zonetool::iw7::PHYSICS_CONTENTS_SOLID;
+						if (model_partitions[p] || !((contents ? contents : zonetool::iw7::PHYSICS_CONTENTS_SOLID) & blocking))
+						{
+							continue;
+						}
+
+						const auto& partition = clipmap->partitions[p];
+						const auto vert_base = 1024u * partition.firstVertSegment;
+						for (auto t = partition.firstTri; t < partition.firstTri + partition.triCount && t < clipmap->triCount; t++)
+						{
+							sight_triangle out{};
+							auto valid = true;
+							for (auto corner = 0; corner < 3 && valid; corner++)
+							{
+								const auto index = vert_base + clipmap->triIndices[t * 3 + corner];
+								valid = index < clipmap->vertCount;
+								if (valid)
+								{
+									std::memcpy(out.verts[corner], clipmap->verts[index], sizeof(out.verts[corner]));
+								}
+							}
+
+							if (!valid)
+							{
+								continue;
+							}
+
+							for (auto axis = 0; axis < 3; axis++)
+							{
+								out.mins[axis] = std::min({out.verts[0][axis], out.verts[1][axis], out.verts[2][axis]});
+								out.maxs[axis] = std::max({out.verts[0][axis], out.verts[1][axis], out.verts[2][axis]});
+							}
+
+							add_to_buckets(sight, sight.triangle_buckets, out.mins, out.maxs, static_cast<unsigned int>(sight.triangles.size()));
+							sight.triangles.emplace_back(out);
+						}
+					}
+				}
+
+				ZONETOOL_INFO("GfxWorld \"%s\": light grid sight traces use %zu brushes and %zu terrain triangles",
+					asset->name.get(), sight.brushes.size(), sight.triangles.size());
+				return sight;
+			}
+
+			bool segment_hits_brush(const sight_brush& brush, const float* start, const float* end)
+			{
+				auto enter = 0.0f;
+				auto exit = 1.0f;
+				for (const auto& plane : brush.planes)
+				{
+					const auto start_distance = plane[0] * start[0] + plane[1] * start[1] + plane[2] * start[2] - plane[3];
+					const auto end_distance = plane[0] * end[0] + plane[1] * end[1] + plane[2] * end[2] - plane[3];
+					if (start_distance > 0.0f && end_distance > 0.0f)
+					{
+						return false;
+					}
+
+					if (start_distance <= 0.0f && end_distance <= 0.0f)
+					{
+						continue;
+					}
+
+					const auto fraction = start_distance / (start_distance - end_distance);
+					if (start_distance > 0.0f)
+					{
+						enter = std::max(enter, fraction);
+					}
+					else
+					{
+						exit = std::min(exit, fraction);
+					}
+
+					if (enter > exit)
+					{
+						return false;
+					}
+				}
+				return true;
+			}
+
+			bool segment_hits_triangle(const sight_triangle& triangle, const float* start, const float* end)
+			{
+				const auto& v = triangle.verts;
+				const float edge1[3] = {v[1][0] - v[0][0], v[1][1] - v[0][1], v[1][2] - v[0][2]};
+				const float edge2[3] = {v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2]};
+				const float direction[3] = {end[0] - start[0], end[1] - start[1], end[2] - start[2]};
+				const float p[3] = {direction[1] * edge2[2] - direction[2] * edge2[1], direction[2] * edge2[0] - direction[0] * edge2[2], direction[0] * edge2[1] - direction[1] * edge2[0]};
+				const auto determinant = edge1[0] * p[0] + edge1[1] * p[1] + edge1[2] * p[2];
+				if (std::fabs(determinant) < 1e-8f)
+				{
+					return false;
+				}
+
+				const auto inverse = 1.0f / determinant;
+				const float offset[3] = {start[0] - v[0][0], start[1] - v[0][1], start[2] - v[0][2]};
+				const auto u = (offset[0] * p[0] + offset[1] * p[1] + offset[2] * p[2]) * inverse;
+				if (u < 0.0f || u > 1.0f)
+				{
+					return false;
+				}
+
+				const float q[3] = {offset[1] * edge1[2] - offset[2] * edge1[1], offset[2] * edge1[0] - offset[0] * edge1[2], offset[0] * edge1[1] - offset[1] * edge1[0]};
+				const auto w = (direction[0] * q[0] + direction[1] * q[1] + direction[2] * q[2]) * inverse;
+				if (w < 0.0f || u + w > 1.0f)
+				{
+					return false;
+				}
+
+				const auto t = (edge2[0] * q[0] + edge2[1] * q[1] + edge2[2] * q[2]) * inverse;
+				return t >= 0.0f && t <= 1.0f;
+			}
+
+			template <typename T, typename F>
+			bool segment_hits_any(const world_sight& sight, const std::vector<T>& shapes, const std::unordered_map<std::uint64_t, std::vector<unsigned int>>& buckets,
+				const float* start, const float* end, const F& hits)
+			{
+				float mins[3], maxs[3];
+				for (auto axis = 0; axis < 3; axis++)
+				{
+					mins[axis] = std::min(start[axis], end[axis]);
+					maxs[axis] = std::max(start[axis], end[axis]);
+				}
+
+				int low[3], high[3];
+				bucket_range(sight, mins, maxs, low, high);
+
+				std::vector<unsigned int> candidates;
+				for (auto z = low[2]; z <= high[2]; z++)
+				{
+					for (auto y = low[1]; y <= high[1]; y++)
+					{
+						for (auto x = low[0]; x <= high[0]; x++)
+						{
+							const auto bucket = buckets.find(sight_bucket_key(x, y, z));
+							if (bucket != buckets.end())
+							{
+								candidates.insert(candidates.end(), bucket->second.begin(), bucket->second.end());
+							}
+						}
+					}
+				}
+
+				std::sort(candidates.begin(), candidates.end());
+				candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+				for (const auto index : candidates)
+				{
+					const auto& shape = shapes[index];
+					if (shape.mins[0] > maxs[0] || shape.mins[1] > maxs[1] || shape.mins[2] > maxs[2]
+						|| shape.maxs[0] < mins[0] || shape.maxs[1] < mins[1] || shape.maxs[2] < mins[2])
+					{
+						continue;
+					}
+
+					if (hits(shape, start, end))
+					{
+						return true;
+					}
+				}
+				return false;
+			}
+
+			bool grid_corner_blocked(const world_sight& sight, const float* sample_position, const float* corner)
+			{
+				const float direction[3] = {sample_position[0] - corner[0], sample_position[1] - corner[1], sample_position[2] - corner[2]};
+				const auto length = vector_length(direction);
+				const auto nudge = length > 0.0f ? 0.01f / length : 0.0f;
+				const float nudged[3] = {corner[0] + direction[0] * nudge, corner[1] + direction[1] * nudge, corner[2] + direction[2] * nudge};
+
+				return segment_hits_any(sight, sight.brushes, sight.brush_buckets, sample_position, nudged, segment_hits_brush)
+					|| segment_hits_any(sight, sight.triangles, sight.triangle_buckets, sample_position, nudged, segment_hits_triangle);
+			}
+
+			void convert_probe_volume(source::GfxWorld* asset, source::clipMap_t* clipmap, target::GfxWorld* new_asset, utils::memory::allocator& allocator)
 			{
 				const auto& source_grid = asset->lightGrid;
 				const auto* entries = source_grid.entries.value ? source_grid.entries.get() : nullptr;
@@ -2049,6 +2400,7 @@ namespace zonetool::iw5::converter::iw7
 				}
 
 				grid_cells grid_samples;
+				std::unordered_set<std::uint64_t> traced_cells;
 				if (entries && colors && source_grid.rowDataStart.value && source_grid.rawRowData.value)
 				{
 					std::vector<probe_sh> colour_cache(source_grid.colorCount, probe_sh{});
@@ -2080,15 +2432,45 @@ namespace zonetool::iw5::converter::iw7
 
 						auto cell = colour_cache[entry.colorsIndex];
 						cell[27] = is_sun_light(entry.primaryLightIndex, asset->lastSunPrimaryLightIndex) ? 1.0f : 0.0f;
-						grid_samples[grid_key(reference.pos[0], reference.pos[1], reference.pos[2])] = cell;
+						const auto key = grid_key(reference.pos[0], reference.pos[1], reference.pos[2]);
+						grid_samples[key] = cell;
+						if (entry.needsTrace)
+						{
+							traced_cells.insert(key);
+						}
 					}
 
 					trace_sun_visibility(asset, grid_samples);
 					smooth_sun_visibility(grid_samples);
 				}
 
+				if (!grid_samples.empty())
+				{
+					int low[3] = {INT_MAX, INT_MAX, INT_MAX};
+					int high[3] = {INT_MIN, INT_MIN, INT_MIN};
+					for (const auto& cell : grid_samples)
+					{
+						int position[3];
+						grid_position(cell.first, position);
+						for (auto axis = 0; axis < 3; axis++)
+						{
+							low[axis] = std::min(low[axis], position[axis]);
+							high[axis] = std::max(high[axis], position[axis]);
+						}
+					}
+
+					const float cell_size[3] = {32.0f, 32.0f, 64.0f};
+					const int cell_bias[3] = {4096, 4096, 2048};
+					for (auto axis = 0; axis < 3; axis++)
+					{
+						params.bounds_min[axis] = static_cast<float>(low[axis] - cell_bias[axis]) * cell_size[axis];
+						params.bounds_max[axis] = static_cast<float>(high[axis] - cell_bias[axis] + 1) * cell_size[axis];
+					}
+				}
+
 				ZONETOOL_INFO("GfxWorld \"%s\": %zu light grid cells for probe sampling", asset->name.get(), grid_samples.size());
 
+				const auto sight = build_world_sight(clipmap, asset, params.bounds_min, params.bounds_max);
 				const auto sample = [&](const float* position, float* out_sh)
 				{
 					const auto x = static_cast<int>(std::floor(position[0] / 32.0f)) + 4096;
@@ -2102,8 +2484,10 @@ namespace zonetool::iw5::converter::iw7
 						position[2] / 64.0f - std::floor(position[2] / 64.0f),
 					};
 
-					float blended[28]{};
-					auto total_weight = 0.0f;
+					const probe_sh* corner_cells[8]{};
+					float corner_weights[8]{};
+					bool corner_visible[8]{};
+					auto any_visible = false;
 					for (auto corner = 0; corner < 8; corner++)
 					{
 						const int offset[3] = {corner & 1, (corner >> 1) & 1, (corner >> 2) & 1};
@@ -2112,7 +2496,8 @@ namespace zonetool::iw5::converter::iw7
 							continue;
 						}
 
-						const auto found = grid_samples.find(grid_key(x + offset[0], y + offset[1], z + offset[2]));
+						const auto key = grid_key(x + offset[0], y + offset[1], z + offset[2]);
+						const auto found = grid_samples.find(key);
 						if (found == grid_samples.end())
 						{
 							continue;
@@ -2124,11 +2509,38 @@ namespace zonetool::iw5::converter::iw7
 							weight *= offset[axis] ? fraction[axis] : 1.0f - fraction[axis];
 						}
 
+						if (weight < 0.001f)
+						{
+							continue;
+						}
+
+						const float corner_position[3] =
+						{
+							static_cast<float>(x + offset[0] - 4096) * 32.0f,
+							static_cast<float>(y + offset[1] - 4096) * 32.0f,
+							static_cast<float>(z + offset[2] - 2048) * 64.0f,
+						};
+
+						corner_cells[corner] = &found->second;
+						corner_weights[corner] = weight;
+						corner_visible[corner] = !traced_cells.contains(key) || !grid_corner_blocked(sight, position, corner_position);
+						any_visible |= corner_visible[corner];
+					}
+
+					float blended[28]{};
+					auto total_weight = 0.0f;
+					for (auto corner = 0; corner < 8; corner++)
+					{
+						if (!corner_cells[corner] || (any_visible && !corner_visible[corner]))
+						{
+							continue;
+						}
+
 						for (auto k = 0; k < 28; k++)
 						{
-							blended[k] += found->second[k] * weight;
+							blended[k] += (*corner_cells[corner])[k] * corner_weights[corner];
 						}
-						total_weight += weight;
+						total_weight += corner_weights[corner];
 					}
 
 					if (total_weight > 0.0f)
@@ -2581,7 +2993,7 @@ namespace zonetool::iw5::converter::iw7
 			return names;
 		}
 
-		target::GfxWorld* convert(source::GfxWorld* asset, utils::memory::allocator& allocator)
+		target::GfxWorld* convert(source::GfxWorld* asset, source::clipMap_t* clipmap, utils::memory::allocator& allocator)
 		{
 			const auto new_asset = allocator.allocate<target::GfxWorld>();
 
@@ -2692,7 +3104,7 @@ namespace zonetool::iw5::converter::iw7
 
 			convert_light_regions(asset, new_asset, allocator);
 			convert_dpvs(asset, new_asset, allocator);
-			convert_probe_volume(asset, new_asset, allocator);
+			convert_probe_volume(asset, clipmap, new_asset, allocator);
 			convert_light_lists(asset, new_asset, collect_occupancy(asset), allocator);
 
 			std::memcpy(new_asset->dpvsDyn.dynEntClientWordCount, asset->dpvsDyn.dynEntClientWordCount, sizeof(asset->dpvsDyn.dynEntClientWordCount));
@@ -2723,10 +3135,10 @@ namespace zonetool::iw5::converter::iw7
 			return new_asset;
 		}
 
-		void dump(source::GfxWorld* asset)
+		void dump(source::GfxWorld* asset, source::clipMap_t* clipmap)
 		{
 			utils::memory::allocator allocator;
-			const auto converted = convert(asset, allocator);
+			const auto converted = convert(asset, clipmap, allocator);
 			zonetool::iw7::gfx_world::dump(converted);
 
 			std::vector<target::GfxImage*> probes;

@@ -1045,7 +1045,7 @@ namespace zonetool::iw5::converter::iw7
 				return count;
 			}
 
-			target::GfxImage* convert_file(zonetool::iw5::GfxImage* asset, utils::memory::allocator& allocator)
+			target::GfxImage* convert_file(zonetool::iw5::GfxImage* asset, const std::uint8_t semantic, utils::memory::allocator& allocator)
 			{
 				if (!read_file)
 				{
@@ -1076,11 +1076,11 @@ namespace zonetool::iw5::converter::iw7
 						return nullptr;
 					}
 
-					return build_image(name.data(), asset->semantic, bitmap_format, width, height, pixels.data(),
+					return build_image(name.data(), semantic, bitmap_format, width, height, pixels.data(),
 						static_cast<std::size_t>(width) * height * pixel_bytes(bitmap_format), allocator);
 				}
 
-				return build_image(name.data(), asset->semantic, header.format, width, height,
+				return build_image(name.data(), semantic, header.format, width, height,
 					bytes + header.size, file.size() - header.size, allocator);
 			}
 
@@ -1435,12 +1435,12 @@ namespace zonetool::iw5::converter::iw7
 			return make_packed_image(name, target::TS_ALPHA_REVEAL_THICKNESS_MAP, DXGI_FORMAT_BC4_UNORM, colour, levels, allocator);
 		}
 
-		target::GfxImage* convert(zonetool::iw5::GfxImage* asset, utils::memory::allocator& allocator)
+		target::GfxImage* convert(zonetool::iw5::GfxImage* asset, const std::uint8_t semantic, utils::memory::allocator& allocator)
 		{
 			const auto load_def = asset->texture.loadDef.get();
 			if (!load_def || load_def->resourceSize <= 0)
 			{
-				return convert_file(asset, allocator);
+				return convert_file(asset, semantic, allocator);
 			}
 
 			const auto format = normalize_format(load_def->format);
@@ -1455,8 +1455,13 @@ namespace zonetool::iw5::converter::iw7
 				return nullptr;
 			}
 
-			return build_image(asset->name.get(), asset->semantic, format, asset->width, asset->height,
+			return build_image(asset->name.get(), semantic, format, asset->width, asset->height,
 				reinterpret_cast<const std::uint8_t*>(load_def->data), static_cast<std::size_t>(load_def->resourceSize), allocator);
+		}
+
+		target::GfxImage* convert(zonetool::iw5::GfxImage* asset, utils::memory::allocator& allocator)
+		{
+			return convert(asset, asset->semantic, allocator);
 		}
 
 		void dump(zonetool::iw5::GfxImage* asset)

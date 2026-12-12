@@ -129,7 +129,7 @@ namespace zonetool::convert::iw5_iw7
 			case source::ASSET_TYPE_GFXWORLD:
 			{
 				const auto world = header_as<source::GfxWorld>(header);
-				stage::gfxworld::dump(world);
+				stage::gfxworld::dump(world, static_cast<source::clipMap_t*>(zonetool::db_find_asset(source::ASSET_TYPE_CLIPMAP, world->name.get())));
 				dump_level(world->name.get());
 				break;
 			}

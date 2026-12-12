@@ -437,7 +437,13 @@ zt_trace_state()
 			{
 				const auto iw4_asset = source::converter::iw4::gfxworld::convert(header_as<source::GfxWorld>(header), allocator);
 				const auto iw5_asset = zonetool::iw4::converter::iw5::gfxworld::convert(iw4_asset, allocator);
-				zonetool::iw5::converter::iw7::gfxworld::dump(iw5_asset);
+				auto clipmap = static_cast<source::clipMap_t*>(zonetool::db_find_asset(source::ASSET_TYPE_CLIPMAP_PVS, iw5_asset->name.get()));
+				if (!clipmap)
+				{
+					clipmap = static_cast<source::clipMap_t*>(zonetool::db_find_asset(source::ASSET_TYPE_CLIPMAP, iw5_asset->name.get()));
+				}
+				const auto iw5_clipmap = clipmap ? zonetool::iw4::converter::iw5::clipmap::convert(source::converter::iw4::clipmap::convert(clipmap, allocator), allocator) : nullptr;
+				zonetool::iw5::converter::iw7::gfxworld::dump(iw5_asset, iw5_clipmap);
 				zonetool::iw5::converter::iw7::level::dump_net_const_strings();
 				zonetool::iw5::converter::iw7::level::dump_empty_glass_world(iw5_asset->name);
 				zonetool::iw5::converter::iw7::level::dump_empty_fx_world(iw5_asset->name);

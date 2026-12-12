@@ -29,6 +29,7 @@ namespace zonetool::iw5::converter::iw7
 
 		std::uint8_t convert_semantic(std::uint8_t semantic);
 		zonetool::iw7::GfxImage* convert(zonetool::iw5::GfxImage* asset, utils::memory::allocator& allocator);
+		zonetool::iw7::GfxImage* convert(zonetool::iw5::GfxImage* asset, std::uint8_t semantic, utils::memory::allocator& allocator);
 		void dump(zonetool::iw5::GfxImage* asset);
 
 		bool decode(zonetool::iw5::GfxImage* asset, decoded_image& out);

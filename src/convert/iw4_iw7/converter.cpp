@@ -240,7 +240,12 @@ namespace zonetool::convert::iw4_iw7
 			case source::ASSET_TYPE_GFXWORLD:
 			{
 				const auto world = stage::gfxworld::convert(header_as<source::GfxWorld>(header), allocator);
-				target::gfxworld::dump(world);
+				auto clipmap = static_cast<source::clipMap_t*>(zonetool::db_find_asset(source::ASSET_TYPE_CLIPMAP_MP, world->name.get()));
+				if (!clipmap)
+				{
+					clipmap = static_cast<source::clipMap_t*>(zonetool::db_find_asset(source::ASSET_TYPE_CLIPMAP_SP, world->name.get()));
+				}
+				target::gfxworld::dump(world, clipmap ? stage::clipmap::convert(clipmap, allocator) : nullptr);
 				dump_level(world->name.get());
 
 				for (const auto& name : target::gfxworld::find_coplanar_alpha_test_materials(world))
