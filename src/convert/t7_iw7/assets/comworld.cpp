@@ -157,6 +157,12 @@ namespace zonetool::t7
 					return tan_final * (static_cast<double>(light.orthoDist) + light.cut_off) / light.cut_off;
 				}
 
+				float smoothstep(float t)
+				{
+					t = std::clamp(t, 0.0f, 1.0f);
+					return t * t * (3.0f - 2.0f * t);
+				}
+
 				float distance_falloff(const GfxConfig_Light& light, const float radius)
 				{
 					if (light.cut_off <= 0.0f || radius <= 0.0f)
@@ -232,15 +238,27 @@ namespace zonetool::t7
 						normalize(dst.dir);
 					}
 
-					const auto shift_cut_on = is_spot && src.cut_off > src.cut_on + 1.0f // BO3 spots evaluate 0 before cut_on: origin advanced to cut_on, color scaled
+					const auto range = std::max(src.cut_off - src.cut_on, 0.001f);
+					const auto shift_cut_on = is_spot && src.cut_off > src.cut_on + 1.0f
 						&& src.cut_on >= 20.0f && src.cut_on >= 0.20f * src.cut_off;
-					const auto effective_cut_off = shift_cut_on ? (src.cut_off - src.cut_on) : src.cut_off;
+					const auto thin_far_slab = shift_cut_on && src.cut_on >= 0.45f * src.cut_off && range <= 35.0f;
+					float shift_dist = 0.0f;
+					if (thin_far_slab)
+					{
+						const auto standoff = std::min(src.cut_on, 20.0f);
+						shift_dist = src.cut_on - standoff;
+					}
+					else if (shift_cut_on)
+					{
+						shift_dist = src.cut_on + std::min(4.5f, 0.15f * range);
+					}
+					const auto effective_cut_off = std::max(src.cut_off - shift_dist, 1.0f);
 
-					if (shift_cut_on)
+					if (shift_dist > 0.0f)
 					{
 						for (auto c = 0; c < 3; c++)
 						{
-							dst.origin[c] -= dst.dir[c] * src.cut_on;
+							dst.origin[c] -= dst.dir[c] * shift_dist;
 						}
 						const auto foot_scale = static_cast<double>(src.cut_off) / static_cast<double>(effective_cut_off);
 						const auto shifted_tan = tan_edge * foot_scale;
@@ -253,28 +271,55 @@ namespace zonetool::t7
 						dst.cosHalfFovInner = std::clamp(cone_cos(inner, tan_edge), dst.cosHalfFovOuter + 0.002f, 0.9999f);
 					}
 
-					const auto d_mid_bo3 = std::max(12.0f, 0.5f * (src.cut_on + src.cut_off));
-					const auto d_att_eff = std::min(src.dAttenuation, d_mid_bo3);
-					auto power_scale = d_att_eff * d_att_eff * cookie_scale;
-					auto effective_bulb = d_att_eff;
-					if (shift_cut_on)
-					{
-						const auto d_mid_iw7 = std::max(6.0f, 0.5f * effective_cut_off);
-						const auto ratio = d_mid_iw7 / d_mid_bo3;
-						power_scale *= ratio * ratio;
-						effective_bulb *= ratio;
-					}
-					dst.bulbRadius = std::clamp(std::max(src.bulbRadius, effective_bulb), 1.0f, 12.0f);
-					for (auto c = 0; c < 3; c++)
-					{
-						dst.color[c] = src._color[c] * src.exploderFade * power_scale * map::bo3_light_scale;
-					}
-
 					const auto min_cos = dst.canUseShadowMap ? 0.25f : 0.5f;
 					dst.radius = is_spot ? (effective_cut_off / std::max(dst.cosHalfFovOuter, min_cos)) : effective_cut_off;
 					dst.distanceFalloff = std::max(distance_falloff(src, dst.radius), 0.20f);
 					dst.fadeOffsetRt[0] = 0.0f;
 					dst.fadeOffsetRt[1] = 0.0f;
+					dst.bulbRadius = 1.0f;
+
+					const auto near_span = std::clamp(src.near_edge, 0.001f, 1.0f) * range;
+					const auto far_span = (1.0f - std::clamp(src.far_edge, 0.0f, 0.999f)) * range;
+					const auto d_att = std::max(src.dAttenuation, 1.0f);
+					double bo3_peak = 0.0;
+					double num = 0.0, den = 0.0;
+					constexpr int samples = 64;
+					for (int s = 0; s < samples; s++)
+					{
+						const auto frac = (static_cast<double>(s) + 0.5) / static_cast<double>(samples);
+						const auto d_bo3 = static_cast<double>(src.cut_on) + static_cast<double>(range) * frac;
+						const auto d_iw7 = std::max(1.0, d_bo3 - static_cast<double>(shift_dist));
+						const auto att_bo3 = std::min(1.0, (static_cast<double>(d_att) * d_att) / std::max(d_bo3 * d_bo3, 1e-6));
+						const auto s_near = smoothstep(static_cast<float>((d_bo3 - src.cut_on) / near_span));
+						const auto s_far = smoothstep(static_cast<float>((src.cut_off - d_bo3) / far_span));
+						const auto a_bo3 = att_bo3 * s_near * s_far;
+						bo3_peak = std::max(bo3_peak, a_bo3);
+
+						const auto iw7_t = (static_cast<double>(dst.radius) - d_iw7) / std::max(static_cast<double>(dst.distanceFalloff) * dst.radius, 1e-6);
+						const auto a_iw7 = (1.0 / (d_iw7 * d_iw7)) * smoothstep(static_cast<float>(iw7_t));
+						if (d_iw7 >= 8.0)
+						{
+							num += a_bo3 * a_iw7;
+							den += a_iw7 * a_iw7;
+						}
+					}
+					auto power_scale = den > 1e-12 ? static_cast<float>(num / den) : (d_att * d_att);
+					const auto ref_near = std::max(12.0f, thin_far_slab ? 20.0f : d_att);
+					const auto peak_cap = static_cast<float>(bo3_peak) * ref_near * ref_near;
+					power_scale = std::min(power_scale, peak_cap);
+					power_scale *= cookie_scale;
+					if (src.specScale < 0.01f)
+					{
+						power_scale *= 0.40f;
+					}
+					if (!is_spot && src.shadowQuality != SHADOW_QUALITY_NONE && src.shadowQuality != SHADOW_QUALITY_INVALID)
+					{
+						power_scale *= 0.50f;
+					}
+					for (auto c = 0; c < 3; c++)
+					{
+						dst.color[c] = src._color[c] * src.exploderFade * power_scale * map::bo3_light_scale;
+					}
 
 					if (is_spot)
 					{

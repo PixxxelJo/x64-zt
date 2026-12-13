@@ -1957,6 +1957,8 @@ namespace zonetool::t7
 			std::mutex cache_mutex;
 			std::unordered_map<std::string, std::string> written_json;
 			std::unordered_set<std::string> atlas_written;
+			std::mutex flipbook_mutex;
+			std::unordered_map<const Material*, flipbook_screen> flipbook_map;
 
 			bool claim_image(const std::string& image, const std::string& material, const bool shared)
 			{
@@ -4257,6 +4259,10 @@ namespace zonetool::t7
 				written_json.clear();
 				atlas_written.clear();
 			}
+			{
+				std::lock_guard fb(flipbook_mutex);
+				flipbook_map.clear();
+			}
 			std::lock_guard checked(gpu_programs_mutex);
 			gpu_programs.clear();
 		}
@@ -5723,6 +5729,129 @@ namespace zonetool::t7
 					scan_anim(mp);
 
 					const auto is_flipbook = row_count > 1.5f || col_count > 1.5f;
+					if (is_flipbook)
+					{
+						float image_time = 0.0f;
+						bool uv_toggle = false;
+						float tint_rgb[3] = { 1.0f, 1.0f, 1.0f };
+						float hdr_scale = 1.0f;
+						const auto scan_flip = [&](const material_program& prog)
+						{
+							if (!prog.globals)
+							{
+								return;
+							}
+							if (const auto* it = find_variable(prog, "imageTime"))
+							{
+								const auto v = read_float(prog, it, 0);
+								if (std::isfinite(v) && v > 0.0f) image_time = v;
+							}
+							if (const auto* ut = find_variable(prog, "uvMotionToggle1"))
+							{
+								if (read_float(prog, ut, 0) > 0.5f) uv_toggle = true;
+							}
+							if (const auto* hs = find_variable(prog, "hdrScale"))
+							{
+								const auto v = read_float(prog, hs, 0);
+								if (std::isfinite(v) && v > 0.0f) hdr_scale = v;
+							}
+							if (const auto* et = find_variable(prog, "emissiveTint1"))
+							{
+								for (auto c = 0u; c < 3; c++)
+								{
+									const auto v = read_float(prog, et, c);
+									if (std::isfinite(v) && v > 0.0f) tint_rgb[c] = v;
+								}
+							}
+						};
+						scan_flip(lit);
+						scan_flip(mp);
+
+						const auto rows = static_cast<unsigned int>(std::lround(row_count));
+						const auto cols = static_cast<unsigned int>(std::lround(col_count));
+						const auto pow2 = [](const unsigned int n) { return n >= 1 && (n & (n - 1)) == 0; };
+						const auto* color_tex = find_texture(material, hash_color_map);
+						const auto* color_img = color_tex && readable(color_tex->image, sizeof(GfxImage)) ? color_tex->image : nullptr;
+						if (uv_toggle && image_time > 1e-4f && pow2(rows) && pow2(cols) && rows * cols >= 2 && rows * cols <= 256 && color_img)
+						{
+							if (const auto decoded = material_texture::decode(color_img); decoded && !decoded->is_float && decoded->width > 0 && decoded->height > 0 && !decoded->levels8.empty())
+							{
+								if (const auto* eq_donor = world_techset_donors::find("eq_effect_zfeather_blend_tab_lin_ndw_nocast_evc_em"))
+								{
+									const auto fb_img = base + "_fb";
+									if (claim_image(fb_img, name, true))
+									{
+										image_levels fb_levels{ decoded->width, decoded->height };
+										const auto full = mip_count(decoded->width, decoded->height);
+										for (auto l = 0u; l < full; l++)
+										{
+											if (l < decoded->level_count())
+											{
+												std::uint32_t lw = 0, lh = 0;
+												decoded->level_size(l, lw, lh);
+												const auto& src_lvl = decoded->levels8[l];
+												std::vector<std::uint8_t> rgba(static_cast<std::size_t>(lw) * lh * 4);
+												for (std::size_t i = 0; i < static_cast<std::size_t>(lw) * lh; i++)
+												{
+													for (auto c = 0u; c < 3; c++)
+													{
+														const auto lin = std::pow(static_cast<float>(src_lvl[i * 4 + c]) / 255.0f, 2.2f) * tint_rgb[c];
+														rgba[i * 4 + c] = to_byte(std::pow(std::clamp(lin, 0.0f, 1.0f), 1.0f / 2.2f));
+													}
+													rgba[i * 4 + 3] = p.surface ? src_lvl[i * 4 + 3] : 255;
+												}
+												fb_levels.rgba.emplace_back(std::move(rgba));
+											}
+											else
+											{
+												fb_levels.rgba.push_back(halve(fb_levels.rgba.back(), std::max(1u, decoded->width >> (l - 1)),
+													std::max(1u, decoded->height >> (l - 1))));
+											}
+										}
+										total_image_bytes += write_image(fb_img, fb_levels, DXGI_FORMAT_BC7_UNORM, zonetool::iw7::TS_COLOR_MAP, 0x300, gpu);
+									}
+
+									const auto vfx_mat = "eq/" + fb_img;
+									auto atlas_donor = *eq_donor;
+									atlas_donor.atlas_rows = static_cast<unsigned char>(rows);
+									atlas_donor.atlas_columns = static_cast<unsigned char>(cols);
+									info eq_inf{};
+									eq_inf.name = vfx_mat;
+									eq_inf.cls = surface_class::trans;
+									eq_inf.sort_key = eq_donor->sort_key;
+									eq_inf.camera_region = eq_donor->camera_region;
+									eq_inf.casts_shadow = false;
+									eq_inf.lightmapped = false;
+									const auto em_val = (emissive_scale > 0.0f ? emissive_scale : hdr_scale) * map::bo3_light_scale;
+									const std::vector<std::pair<std::uint32_t, std::array<float, 4>>> eq_consts = {
+										{ 1128936273u, { static_cast<float>(cols), static_cast<float>(rows), 1.0f, 1.0f } },
+										{ 1300144692u, { 60000.0f, 1.0f / 60000.0f, 1.0f / 60000.0f, std::numeric_limits<float>::quiet_NaN() } },
+										{ 3944623239u, { em_val, 0.0f, 0.0f, 0.0f } },
+									};
+									const std::vector<iw7_texture_slot> eq_slots = {
+										{ 878789447u, fb_img },
+										{ 2695565377u, fb_img },
+									};
+									write_material_json(vfx_mat, atlas_donor, eq_inf, iw7_state_flags(*eq_donor, lit.technique), eq_consts, eq_slots, false);
+
+									for (auto& c : constants)
+									{
+										if (c.first == r_hash_string("emissiveParams"))
+										{
+											c.second = { 0.0f, 0.0f, 0.0f, 0.0f };
+										}
+									}
+
+									const auto fps = std::clamp(1.0f / image_time, 1.0f, 60.0f);
+									{
+										std::lock_guard _(flipbook_mutex);
+										flipbook_map.emplace(material, flipbook_screen{ name, vfx_mat, fb_img, rows, cols, fps, em_val });
+									}
+									ZONETOOL_INFO("model material %s: registered native flipbook %ux%u @ %.2f fps (%s)", name.data(), cols, rows, fps, vfx_mat.data());
+								}
+							}
+						}
+					}
 					if (!is_flipbook && !anim_var.empty())
 					{
 						if (!p.surface || promote_opaque)
@@ -6082,6 +6211,11 @@ namespace zonetool::t7
 		std::size_t image_bytes()
 		{
 			return total_image_bytes;
+		}
+
+		const std::unordered_map<const Material*, flipbook_screen>& flipbook_screens()
+		{
+			return flipbook_map;
 		}
 
 		std::string stage_report()

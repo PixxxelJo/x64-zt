@@ -436,6 +436,10 @@ namespace zonetool::t7
 
 				void generate_rotation_module(convert_context& ctx, std::vector<i7::ParticleModuleDef>& modules)
 				{
+					if (ctx.elem->elemType == FX_ELEM_TYPE_TAIL || ctx.elem->elemType == FX_ELEM_TYPE_LINE)
+					{
+						return;
+					}
 					const auto vis = get_vis_samples(ctx.elem);
 					if (!vis.samples)
 					{
@@ -636,6 +640,10 @@ namespace zonetool::t7
 
 				void generate_init_rotation_module(convert_context& ctx, std::vector<i7::ParticleModuleDef>& modules)
 				{
+					if (ctx.elem->elemType == FX_ELEM_TYPE_TAIL || ctx.elem->elemType == FX_ELEM_TYPE_LINE)
+					{
+						return;
+					}
 					const auto& r = ctx.elem->initialRotation;
 					if (r.base == 0.0f && r.amplitude == 0.0f)
 					{

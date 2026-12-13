@@ -6,6 +6,9 @@
 #include <utils/io.hpp>
 #include <utils/cryptography.hpp>
 #include <utils/flags.hpp>
+#include <formats/imagefile.hpp>
+#include <parallel.hpp>
+#include <timing.hpp>
 
 #include <zlib.h>
 #include <lz4.h>
@@ -43,6 +46,13 @@ static_assert(COMPRESS_BLOCK_TYPE == COMPRESS_BLOCK_TYPE_LZ4 || COMPRESSOR == CO
 
 namespace zonetool::iw7
 {
+	namespace
+	{
+		timing::accumulator g_zone_acc;
+		std::uint64_t g_get_asset_ptr_ns = 0;
+		std::uint64_t g_get_asset_ptr_calls = 0;
+	}
+
 	namespace compression::iwc
 	{
 		size_t align_value(size_t value, unsigned int alignment)
@@ -165,13 +175,86 @@ namespace zonetool::iw7
 
 		std::vector<std::uint8_t> compress_block(const std::uint8_t* data, const std::size_t size, const int type)
 		{
-			std::vector<std::uint8_t> out_buffer;
-
-			auto bytes_to_compress = size;
-			if (bytes_to_compress > std::numeric_limits<unsigned int>::max())
+			if (size > std::numeric_limits<unsigned int>::max())
 			{
 				throw std::runtime_error("cannot compress more than `std::numeric_limits<unsigned int>::max()` bytes");
 			}
+
+			if ((type == XBLOCK_COMPRESSION_LZ4 || type == XBLOCK_COMPRESSION_LZ4HC) && size > 0)
+			{
+				const std::size_t num_blocks = (size + MAX_BLOCK_SIZE - 1) / MAX_BLOCK_SIZE;
+				std::vector<std::vector<std::uint8_t>> blocks(num_blocks);
+				std::vector<unsigned int> raw_sizes(num_blocks);
+				std::vector<unsigned int> uncomp_sizes(num_blocks);
+
+				const auto compress_range = [&](const std::size_t begin, const std::size_t end)
+				{
+					for (std::size_t b = begin; b < end; b++)
+					{
+						const auto offset = b * MAX_BLOCK_SIZE;
+						const auto block_size = static_cast<unsigned int>(std::min<std::size_t>(size - offset, MAX_BLOCK_SIZE));
+						const auto bound = LZ4_compressBound(static_cast<int>(block_size));
+						blocks[b].resize(static_cast<std::size_t>(bound));
+						const auto* src = reinterpret_cast<const char*>(data + offset);
+						const int csize = (type == XBLOCK_COMPRESSION_LZ4)
+							? LZ4_compress_default(src, reinterpret_cast<char*>(blocks[b].data()), static_cast<int>(block_size), bound)
+							: LZ4_compress_HC(src, reinterpret_cast<char*>(blocks[b].data()), static_cast<int>(block_size), bound, LZ4HC_CLEVEL_DEFAULT);
+						raw_sizes[b] = static_cast<unsigned int>(csize);
+						uncomp_sizes[b] = block_size;
+						blocks[b].resize(align_value(static_cast<std::size_t>(csize), 4));
+					}
+				};
+
+				if (num_blocks > 2)
+				{
+					zonetool::parallel::for_each(num_blocks, 4, compress_range);
+				}
+				else
+				{
+					compress_range(0, num_blocks);
+				}
+
+				std::size_t total_size = sizeof(XFileCompressorHeader) + sizeof(XBlockCompressionDataHeader)
+					+ num_blocks * sizeof(XBlockCompressionBlockHeader);
+				for (const auto& blk : blocks)
+				{
+					total_size += blk.size();
+				}
+
+				std::vector<std::uint8_t> out_buffer(total_size);
+				std::size_t pos = 0;
+				const auto append = [&](const void* src, const std::size_t len)
+				{
+					std::memcpy(out_buffer.data() + pos, src, len);
+					pos += len;
+				};
+
+				XFileCompressorHeader compress_header{};
+				std::memcpy(compress_header.magic, "IWC", 3);
+				compress_header.compressor = DB_COMPRESSOR_BLOCK;
+				append(&compress_header, sizeof(compress_header));
+
+				XBlockCompressionDataHeader data_header{};
+				data_header.uncompressedSize = static_cast<unsigned int>(size);
+				data_header.blockSizeAndType.blockSize = MAX_BLOCK_SIZE;
+				data_header.blockSizeAndType.compressionType = (type == XBLOCK_COMPRESSION_LZ4) ? XBLOCK_COMPRESSION_LZ4 : XBLOCK_COMPRESSION_LZ4HC;
+				append(&data_header, sizeof(data_header));
+
+				for (std::size_t b = 0; b < num_blocks; b++)
+				{
+					XBlockCompressionBlockHeader block_header{};
+					block_header.compressedSize = raw_sizes[b];
+					block_header.uncompressedSize = uncomp_sizes[b];
+					append(&block_header, sizeof(block_header));
+					append(blocks[b].data(), blocks[b].size());
+				}
+
+				return out_buffer;
+			}
+
+			std::vector<std::uint8_t> out_buffer;
+
+			auto bytes_to_compress = size;
 
 			auto data_ptr = reinterpret_cast<const char*>(data);
 
@@ -357,88 +440,47 @@ namespace zonetool::iw7
 		{
 			ZONETOOL_INFO("Compressing images...");
 
-			const auto max_threads = utils::flags::get_thread_count() * 2;
-			const auto images_per_thread = std::max(1, static_cast<int>(images.size() / max_threads));
-
-			std::vector<std::thread> threads;
-
-			const auto start_thread = [&](const int index, const int count)
+			zonetool::parallel::for_each(images.size(), 1, [&](const std::size_t begin, const std::size_t end)
 			{
-				threads.emplace_back([&, index, count]
+				for (std::size_t i = begin; i < end; i++)
 				{
-					for (auto i = index; i < index + count; i++)
+					const auto image = images[i];
+					for (auto o = 0; o < 4; o++)
 					{
-						const auto image = images[i];
-						for (auto o = 0; o < 4; o++)
+						auto& path = image->image_stream_blocks_paths[o];
+						if (!path.has_value())
 						{
-							auto& path = image->image_stream_blocks_paths[o];
-							if (!path.has_value())
-							{
-								continue;
-							}
-
-							auto block = utils::io::read_file(path.value());
-							const auto compressed = compression::iwc::compress_block(reinterpret_cast<std::uint8_t*>(block.data()), block.size(), XBLOCK_COMPRESSION_LZ4);
-							const std::string compressed_str = { compressed.begin(), compressed.end() };
-							image->image_stream_blocks[o].emplace(compressed_str);
+							continue;
 						}
+
+						auto block = utils::io::read_file(path.value());
+						const auto compressed = compression::iwc::compress_block(reinterpret_cast<std::uint8_t*>(block.data()), block.size(), XBLOCK_COMPRESSION_LZ4);
+						image->image_stream_blocks[o].emplace(reinterpret_cast<const char*>(compressed.data()), compressed.size());
 					}
-				});
-			};
-
-			auto images_left = static_cast<int>(images.size());
-			auto index = 0;
-			while (images_left > 0)
-			{
-				const auto count = std::min(images_left, images_per_thread);
-				start_thread(index, count);
-				index += count;
-				images_left -= count;
-			}
-
-			for (auto& thread : threads)
-			{
-				if (thread.joinable())
-				{
-					thread.join();
 				}
-			}
+			});
 		}
 
-		void generate(const std::string& fastfile, std::uint16_t index, int ff_version, const std::string& ff_magic,
-			std::vector<gfx_image*> images, zone_memory* mem)
+		bool reuse_iw7_streams(const std::vector<gfx_image*>& images, const std::vector<zonetool::XStreamFile>& streams, zone_memory* mem)
 		{
-			compress_images(images);
-
-			if (images.size() == 0)
+			std::size_t count = 0;
+			for (auto i = 0; i < 4; i++)
 			{
-				return;
+				for (const auto* image : images)
+				{
+					if (!image->image_stream_files[i] && image->image_stream_blocks_paths[i].has_value())
+					{
+						count++;
+					}
+				}
 			}
 
-			std::string image_file_buffer;
-
-			ZONETOOL_INFO("Writing imagefile...");
-
-			XPakHeader header{};
-			std::memcpy(&header.magic, ff_magic.data(), ff_magic.size());
-			header.version = ff_version;
-
-			image_file_buffer.append(reinterpret_cast<char*>(&header), sizeof(XPakHeader));
-
-			const auto write_image_file = [&]
+			if (count != streams.size())
 			{
-				const auto header = reinterpret_cast<XPakHeader*>(image_file_buffer.data());
+				return false;
+			}
 
-				const auto hash_start = reinterpret_cast<std::uint8_t*>(image_file_buffer.data() + sizeof(XPakHeader));
-				const auto len = image_file_buffer.size() - sizeof(XPakHeader);
-
-				const auto hash = utils::cryptography::sha256::compute(hash_start, len, false);
-				std::memcpy(header->hash.bytes, hash.data(), sizeof(header->hash));
-
-				const auto name = filesystem::get_output_path() + fastfile + ".pak";
-				utils::io::write_file(name, image_file_buffer);
-			};
-
+			auto it = streams.begin();
 			for (auto i = 0; i < 4; i++)
 			{
 				for (const auto& image : images)
@@ -449,42 +491,139 @@ namespace zonetool::iw7
 					}
 
 					image->image_stream_files[i] = mem->allocate<XStreamFile>();
-
-					if (!image->image_stream_blocks[i].has_value())
+					if (image->image_stream_blocks_paths[i].has_value())
 					{
-						continue;
+						const auto& src = *it++;
+						image->image_stream_files[i]->offset = src.offset;
+						image->image_stream_files[i]->offsetEnd = src.offsetEnd;
+						image->image_stream_files[i]->fileIndex = src.fileIndex;
+						image->image_stream_files[i]->isLocalized = src.isLocalized != 0;
 					}
-
-					const auto& data = image->image_stream_blocks[i].value();
-					const auto offset = image_file_buffer.size();
-					image_file_buffer.append(reinterpret_cast<const char*>(data.data()), data.size());
-					const auto offset_end = image_file_buffer.size();
-					image->image_stream_blocks[i].reset();
-
-					image->image_stream_files[i]->fileIndex = index;
-					image->image_stream_files[i]->offset = offset;
-					image->image_stream_files[i]->offsetEnd = offset_end;
 				}
 			}
 
-			write_image_file();
+			return true;
+		}
+
+		void generate(const std::string& fastfile, std::uint16_t index, int ff_version, const std::string& ff_magic,
+			std::vector<gfx_image*> images, zone_memory* mem)
+		{
+			if (images.size() == 0)
+			{
+				return;
+			}
+
+			const auto pak_path = filesystem::get_output_path() + fastfile + ".pak";
+			const auto inputs = zonetool::imagefile::get_stream_inputs(images, index, ff_version);
+			if (const auto streams = zonetool::imagefile::find_reusable_streams(fastfile, pak_path, inputs);
+				streams && reuse_iw7_streams(images, *streams, mem))
+			{
+				ZONETOOL_INFO("Streamed images are unchanged, reusing \"%s\"", pak_path.data());
+				return;
+			}
+
+			{
+				const timing::scoped_bucket b(g_zone_acc, "pak:compress_images");
+				compress_images(images);
+			}
+
+			std::size_t total_pak_size = sizeof(XPakHeader);
+			for (auto i = 0; i < 4; i++)
+			{
+				for (const auto& image : images)
+				{
+					if (!image->image_stream_files[i] && image->image_stream_blocks[i].has_value())
+					{
+						total_pak_size += image->image_stream_blocks[i]->size();
+					}
+				}
+			}
+
+			std::string image_file_buffer;
+			image_file_buffer.reserve(total_pak_size);
+
+			ZONETOOL_INFO("Writing imagefile...");
+
+			XPakHeader header{};
+			std::memcpy(&header.magic, ff_magic.data(), ff_magic.size());
+			header.version = ff_version;
+
+			image_file_buffer.append(reinterpret_cast<char*>(&header), sizeof(XPakHeader));
+
+			std::vector<zonetool::XStreamFile> saved_streams;
+			{
+				const timing::scoped_bucket b(g_zone_acc, "pak:assemble_buffer");
+				for (auto i = 0; i < 4; i++)
+				{
+					for (const auto& image : images)
+					{
+						if (image->image_stream_files[i])
+						{
+							continue;
+						}
+
+						image->image_stream_files[i] = mem->allocate<XStreamFile>();
+
+						if (!image->image_stream_blocks[i].has_value())
+						{
+							continue;
+						}
+
+						const auto& data = image->image_stream_blocks[i].value();
+						const auto offset = image_file_buffer.size();
+						image_file_buffer.append(reinterpret_cast<const char*>(data.data()), data.size());
+						const auto offset_end = image_file_buffer.size();
+						image->image_stream_blocks[i].reset();
+
+						image->image_stream_files[i]->fileIndex = index;
+						image->image_stream_files[i]->offset = offset;
+						image->image_stream_files[i]->offsetEnd = offset_end;
+
+						zonetool::XStreamFile saved{};
+						saved.isLocalized = 0;
+						saved.fileIndex = index;
+						saved.offset = offset;
+						saved.offsetEnd = offset_end;
+						saved_streams.push_back(saved);
+					}
+				}
+			}
+
+			{
+				const auto hdr = reinterpret_cast<XPakHeader*>(image_file_buffer.data());
+				const auto hash_start = reinterpret_cast<std::uint8_t*>(image_file_buffer.data() + sizeof(XPakHeader));
+				const auto len = image_file_buffer.size() - sizeof(XPakHeader);
+
+				std::string hash;
+				{
+					const timing::scoped_bucket b(g_zone_acc, "pak:sha256");
+					hash = utils::cryptography::sha256::compute(hash_start, len, false);
+				}
+				std::memcpy(hdr->hash.bytes, hash.data(), sizeof(hdr->hash));
+
+				{
+					const timing::scoped_bucket b(g_zone_acc, "pak:write_file");
+					utils::io::write_file(pak_path, image_file_buffer);
+				}
+			}
+
+			zonetool::imagefile::save_reusable_streams(fastfile, pak_path, inputs, saved_streams);
 		}
 	}
 
 	asset_interface* zone_interface::find_asset(std::int32_t type, const std::string& _name)
 	{
-		if (_name.empty())
+		if (_name.empty() || type < 0 || type >= ASSET_TYPE_COUNT)
 		{
 			return nullptr;
 		}
 
 		const auto name = renamed_asset_name(_name);
-		for (std::size_t idx = 0; idx < m_assets.size(); idx++)
+		const auto& map = this->m_asset_lookup[type];
+		const auto it = map.find(name);
+		if (it != map.end())
 		{
-			if (m_assets[idx]->type() == type && m_assets[idx]->name() == name)
-			{
-				return m_assets[idx].get();
-			}
+			return this->m_assets[it->second].get();
 		}
 
 		return nullptr;
@@ -492,11 +631,12 @@ namespace zonetool::iw7
 
 	void* zone_interface::get_asset_pointer(std::int32_t type, const std::string& _name)
 	{
-		if (_name.empty())
+		if (_name.empty() || type < 0 || type >= ASSET_TYPE_COUNT)
 		{
 			return nullptr;
 		}
 
+		const auto t0 = timing::clock::now();
 		const auto name = renamed_asset_name(_name);
 
 		std::string ref_name = "," + name;
@@ -506,36 +646,42 @@ namespace zonetool::iw7
 			ref_name.erase(0, 1);
 		}
 
-		const std::uint64_t mask = 0x0000000000000000;
-		for (std::size_t idx = 0; idx < m_assets.size(); idx++)
+		const auto& map = this->m_asset_lookup[type];
+		auto it = map.find(name);
+		if (it == map.end())
 		{
-			if (m_assets[idx]->type() == type && (m_assets[idx]->name() == name || m_assets[idx]->name() == ref_name))
-			{
-				auto ptr = mask | (static_cast<std::uint64_t>(XFILE_BLOCK_VIRTUAL) & 0x0F) << 32; // add stream index
-				ptr = (ptr + static_cast<std::uint32_t>((this->m_assetbase + ((16 * idx) + 8) + 1))); // add offset
-				return reinterpret_cast<void*>(ptr);
-			}
+			it = map.find(ref_name);
 		}
 
+		if (it != map.end())
+		{
+			const std::size_t idx = it->second;
+			auto ptr = (static_cast<std::uint64_t>(XFILE_BLOCK_VIRTUAL) & 0x0F) << 32;
+			ptr = (ptr + static_cast<std::uint32_t>((this->m_assetbase + ((16 * idx) + 8) + 1)));
+			g_get_asset_ptr_ns += static_cast<std::uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(timing::clock::now() - t0).count());
+			g_get_asset_ptr_calls += 1;
+			return reinterpret_cast<void*>(ptr);
+		}
+
+		g_get_asset_ptr_ns += static_cast<std::uint64_t>(
+			std::chrono::duration_cast<std::chrono::nanoseconds>(timing::clock::now() - t0).count());
+		g_get_asset_ptr_calls += 1;
 		return nullptr;
 	}
 
 	void zone_interface::add_asset_of_type_by_pointer(std::int32_t type, void* pointer)
 	{
-		if (!pointer)
+		if (!pointer || type < 0 || type >= ASSET_TYPE_COUNT)
 		{
 			return;
 		}
 
 		const std::string& name = get_asset_name(XAssetType(type), pointer);
 
-		// don't add asset if it already exists
-		for (std::size_t idx = 0; idx < m_assets.size(); idx++)
+		if (this->m_asset_lookup[type].contains(name))
 		{
-			if (m_assets[idx]->type() == type && m_assets[idx]->name() == name)
-			{
-				return;
-			}
+			return;
 		}
 
 #define ADD_ASSET_PTR(__type__, ___) \
@@ -544,6 +690,7 @@ namespace zonetool::iw7
 			auto asset = std::make_shared < ___ >(); \
 			asset->init(pointer, this->m_zonemem.get()); \
 			asset->load_depending(this); \
+			this->m_asset_lookup[type].emplace(asset->name(), this->m_assets.size()); \
 			m_assets.push_back(asset); \
 		}
 
@@ -589,13 +736,17 @@ namespace zonetool::iw7
 		if (type == __type__) \
 		{ \
 			auto asset = std::make_shared < ___ >(); \
-			asset->init(name, this->m_zonemem.get()); \
-			if (!asset->pointer() && !asset->referenced()) \
 			{ \
-				ZONETOOL_WARNING("%s \"%s\" not found, adding it as a reference", type_to_string(XAssetType(type)), name.data()); \
-				asset->init(","s + name, this->m_zonemem.get()); \
+				const timing::scoped_bucket b(g_zone_acc, std::string("init:") + type_to_string(XAssetType(type))); \
+				asset->init(name, this->m_zonemem.get()); \
+				if (!asset->pointer() && !asset->referenced()) \
+				{ \
+					ZONETOOL_WARNING("%s \"%s\" not found, adding it as a reference", type_to_string(XAssetType(type)), name.data()); \
+					asset->init(","s + name, this->m_zonemem.get()); \
+				} \
 			} \
 			asset->load_depending(this); \
+			this->m_asset_lookup[type].emplace(asset->name(), this->m_assets.size()); \
 			m_assets.push_back(asset); \
 		}
 
@@ -717,10 +868,12 @@ namespace zonetool::iw7
 		std::uintptr_t following = static_cast<std::uintptr_t>(buf->data_following);
 		std::uintptr_t zero = 0; // data_none
 
-		// write asset types to header
-		for (std::size_t i = 0; i < m_assets.size(); i++)
 		{
-			m_assets[i]->prepare(buf, this->m_zonemem.get());
+			const timing::scoped_bucket b(g_zone_acc, "build:prepare_assets");
+			for (std::size_t i = 0; i < m_assets.size(); i++)
+			{
+				m_assets[i]->prepare(buf, this->m_zonemem.get());
+			}
 		}
 
 		buf->push_stream(XFILE_BLOCK_TEMP);
@@ -971,44 +1124,52 @@ namespace zonetool::iw7
 			buf->write(&following);
 		}
 
-		// write assets
-		for (auto& asset : m_assets)
 		{
+			const timing::scoped_bucket b(g_zone_acc, "build:write_assets");
+			for (auto& asset : m_assets)
+			{
 #ifdef DEBUG
-			ZONETOOL_INFO("writing asset \"%s\" of type %s...", asset->name().data(), type_to_string(XAssetType(asset->type())));
+				ZONETOOL_INFO("writing asset \"%s\" of type %s...", asset->name().data(), type_to_string(XAssetType(asset->type())));
 #endif
 
-			// push stream
-			buf->push_stream(XFILE_BLOCK_TEMP);
-			buf->align(7);
+				buf->push_stream(XFILE_BLOCK_TEMP);
+				buf->align(7);
 
-			// write asset
-			asset->write(this, buf);
+				{
+					const timing::scoped_bucket wb(g_zone_acc, std::string("write:") + type_to_string(XAssetType(asset->type())));
+					asset->write(this, buf);
+				}
 
-			// pop stream
-			buf->pop_stream();
+				buf->pop_stream();
+			}
 		}
 
-		// pop stream
 		buf->pop_stream();
 
 #ifdef DEBUG
-		// Dump zone to disk (for debugging)
 		buf->save("zonetool\\_debug\\" + this->name_ + ".zone", false);
 #endif
 
-		// Compress buffer
 #if (COMPRESSOR == COMPRESSOR_BLOCK)
 #ifdef FF_SIGNED
 		std::vector<DB_AuthHash> chunk_hashes{};
-		const auto buf_compressed = compression::iwc::compress_block_signed(buf->buffer(), buf->size(), COMPRESS_BLOCK_TYPE, chunk_hashes);
+		std::vector<std::uint8_t> buf_compressed;
+		{
+			const timing::scoped_bucket b(g_zone_acc, "build:compress_block");
+			buf_compressed = compression::iwc::compress_block_signed(buf->buffer(), buf->size(), COMPRESS_BLOCK_TYPE, chunk_hashes);
+		}
 		const auto buf_output = buf_compressed.data();
 		const auto buf_output_size = buf_compressed.size();
 #else
-		const auto buf_compressed = compression::iwc::compress_block(buf->buffer(), buf->size(), COMPRESS_BLOCK_TYPE);
+		std::vector<std::uint8_t> buf_compressed;
+		{
+			const timing::scoped_bucket b(g_zone_acc, "build:compress_block");
+			buf_compressed = compression::iwc::compress_block(buf->buffer(), buf->size(), COMPRESS_BLOCK_TYPE);
+		}
 		const auto buf_output = buf_compressed.data();
 		const auto buf_output_size = buf_compressed.size();
 #endif
+		ZONETOOL_INFO("Compressed zone buffer: %zu -> %zu bytes", buf->size(), buf_output_size);
 #elif (COMPRESSOR == COMPRESSOR_PASSTHROUGH)
 		const auto buf_output = buf->buffer();
 		const auto buf_output_size = buf->size();
@@ -1158,7 +1319,16 @@ namespace zonetool::iw7
 		assert(fastfile.size() == header.fileLen);
 
 		const auto path = filesystem::get_output_path() + this->name_ + ".ff";
-		fastfile.save(path, false);
+		{
+			const timing::scoped_bucket b(g_zone_acc, "build:fastfile_save");
+			fastfile.save(path, false);
+		}
+
+		g_zone_acc.add("get_asset_pointer", g_get_asset_ptr_ns, g_get_asset_ptr_calls);
+		g_zone_acc.print_summary("iw7 zone_interface::build");
+		g_zone_acc.reset();
+		g_get_asset_ptr_ns = 0;
+		g_get_asset_ptr_calls = 0;
 
 		ZONETOOL_INFO("Fastfile \"%s\" written to %s", this->name_.data(), path.data());
 		ZONETOOL_INFO("Compiling took %llu msec.", (GetTickCount64() - start_time));
@@ -1166,6 +1336,9 @@ namespace zonetool::iw7
 
 	zone_interface::zone_interface(std::string name)
 	{
+		g_zone_acc.reset();
+		g_get_asset_ptr_ns = 0;
+		g_get_asset_ptr_calls = 0;
 		this->name_ = name;
 
 		this->m_assetbase = 0;
@@ -1176,7 +1349,10 @@ namespace zonetool::iw7
 
 	zone_interface::~zone_interface()
 	{
-		// wipe all assets
+		for (auto& map : this->m_asset_lookup)
+		{
+			map.clear();
+		}
 		m_assets.clear();
 	}
 }

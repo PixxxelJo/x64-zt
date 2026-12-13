@@ -171,6 +171,19 @@ namespace zonetool::t7
 
 		std::size_t image_bytes();
 
+		struct flipbook_screen
+		{
+			std::string material_name;
+			std::string vfx_material;
+			std::string sheet_image;
+			unsigned int rows = 1;
+			unsigned int cols = 1;
+			float fps = 10.0f;
+			float emissive = 1.0f;
+		};
+
+		const std::unordered_map<const Material*, flipbook_screen>& flipbook_screens();
+
 		std::string stage_report();
 
 		void clear();

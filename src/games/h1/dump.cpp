@@ -1,8 +1,12 @@
 #include <std_include.hpp>
 #include "h1.hpp"
 #include "zone/loader.hpp"
+#include <zone/reference_zone.hpp>
 
 #include <game.hpp>
+#include <parallel.hpp>
+#include <timing.hpp>
+#include <utils/flags.hpp>
 
 namespace zonetool::h1
 {
@@ -271,13 +275,14 @@ namespace zonetool::h1
 		std::vector<std::unique_ptr<loaded_zone>> load_required_zones(const converter* converter, const std::filesystem::path& zone_path)
 		{
 			std::vector<std::unique_ptr<loaded_zone>> zones;
-			if (!converter || !converter->required_zones)
+			if (!converter)
 			{
 				return zones;
 			}
 
 			const auto zone_name = zone_path.stem().string();
-			for (const auto& name : converter->required_zones(zone_name))
+			const auto names = converter->required_zones ? converter->required_zones(zone_name) : std::vector<std::string>{};
+			for (const auto& name : names)
 			{
 				if (name == zone_name)
 				{
@@ -294,6 +299,9 @@ namespace zonetool::h1
 				ZONETOOL_INFO("Loading required zone \"%s\"...", name.data());
 				zones.emplace_back(load_zone(*path));
 			}
+
+			reference_zone::load(zones, zone_name, [](const std::string& name) { return game_files::find_zone(name); },
+				[](const std::filesystem::path& path) { return load_zone(path); });
 
 			return zones;
 		}
@@ -389,30 +397,131 @@ namespace zonetool::h1
 	void dump_zone(const std::filesystem::path& zone_folder, const std::filesystem::path& zone_path, const converter* converter)
 	{
 		const auto _ = gsl::finally(db_clear);
+		const timing::scoped_timer total_timer("dump_zone");
+		timing::accumulator phase_acc;
+		timing::accumulator asset_acc;
 
 		prepare_paths(zone_folder, zone_path);
-		const auto required_zones = load_required_zones(converter, zone_path);
+		std::vector<std::unique_ptr<loaded_zone>> required_zones;
+		{
+			const timing::scoped_bucket b(phase_acc, "load_required_zones");
+			required_zones = load_required_zones(converter, zone_path);
+		}
 		const auto techset_zone_headers = collect_techset_zone_headers(required_zones, zone_path);
 		ZONETOOL_INFO("Loading zone \"%s\"...", zone_path.stem().string().data());
-		const auto zone = load_zone(zone_path);
-
-		ZONETOOL_INFO("Dumping %zu assets...", zone->assets.size());
-		for (const auto& asset : zone->assets)
+		std::unique_ptr<loaded_zone> zone;
 		{
-			if ((asset.referenced && !is_dumped_reference(asset, zone->name, techset_zone_headers, converter)) || !is_dumped_type(asset.type))
+			const timing::scoped_bucket b(phase_acc, "load_zone");
+			zone = load_zone(zone_path);
+		}
+
+		const bool verbose_timings = utils::flags::has_flag("timings");
+		auto last_progress = timing::clock::now();
+		const auto total_assets = zone->assets.size();
+
+		ZONETOOL_INFO("Dumping %zu assets...", total_assets);
+		{
+			const timing::scoped_bucket dump_loop_b(phase_acc, "dump_assets_loop");
+			std::vector<std::size_t> image_indices;
+			std::vector<std::size_t> material_indices;
+			std::vector<std::size_t> xmodel_indices;
+			std::vector<std::size_t> xsurf_indices;
+			std::vector<std::size_t> other_indices;
+			image_indices.reserve(total_assets / 4);
+			material_indices.reserve(total_assets / 4);
+			xmodel_indices.reserve(total_assets / 8);
+			xsurf_indices.reserve(total_assets / 4);
+			other_indices.reserve(total_assets / 4);
+			for (std::size_t idx = 0; idx < total_assets; idx++)
 			{
-				continue;
+				const auto& asset = zone->assets[idx];
+				if ((asset.referenced && !is_dumped_reference(asset, zone->name, techset_zone_headers, converter)) || !is_dumped_type(asset.type))
+				{
+					continue;
+				}
+
+				if (converter)
+				{
+					if (asset.type == ASSET_TYPE_IMAGE)
+					{
+						image_indices.push_back(idx);
+						continue;
+					}
+					if (asset.type == ASSET_TYPE_MATERIAL)
+					{
+						material_indices.push_back(idx);
+						continue;
+					}
+					if (asset.type == ASSET_TYPE_XMODEL)
+					{
+						xmodel_indices.push_back(idx);
+						continue;
+					}
+					if (asset.type == ASSET_TYPE_XMODEL_SURFS)
+					{
+						xsurf_indices.push_back(idx);
+						continue;
+					}
+				}
+				other_indices.push_back(idx);
 			}
 
-			dump_zone_asset(asset, converter);
+			const auto run_parallel_type = [&](const std::vector<std::size_t>& indices, const char* type_name, const std::size_t grain)
+			{
+				if (indices.empty())
+				{
+					return;
+				}
+				const timing::scoped_bucket b(asset_acc, type_name);
+				zonetool::parallel::for_each(indices.size(), grain, [&](const std::size_t begin, const std::size_t end)
+				{
+					for (auto i = begin; i < end; i++)
+					{
+						dump_zone_asset(zone->assets[indices[i]], converter);
+					}
+				});
+			};
+
+			run_parallel_type(image_indices, "image", 1);
+			run_parallel_type(material_indices, "material", 1);
+
+			for (std::size_t pos = 0; pos < other_indices.size(); pos++)
+			{
+				const auto& asset = zone->assets[other_indices[pos]];
+				{
+					const timing::scoped_bucket ab(asset_acc, type_to_string(asset.type));
+					dump_zone_asset(asset, converter);
+				}
+
+				if (verbose_timings)
+				{
+					const auto now = timing::clock::now();
+					if (std::chrono::duration_cast<std::chrono::seconds>(now - last_progress).count() >= 15)
+					{
+						last_progress = now;
+						ZONETOOL_INFO("timing: dumped %zu/%zu other assets (last: %s \"%s\", %.1fs elapsed)",
+							pos + 1, other_indices.size(), type_to_string(asset.type),
+							get_asset_name(asset.type, asset.header), total_timer.elapsed_seconds());
+					}
+				}
+			}
+
+			run_parallel_type(xmodel_indices, "xmodel", 1);
+			run_parallel_type(xsurf_indices, "xmodelsurfs", 4);
 		}
 
-		write_asset_csv(zone->name, zone->assets, converter);
+		{
+			const timing::scoped_bucket b(phase_acc, "write_asset_csv");
+			write_asset_csv(zone->name, zone->assets, converter);
+		}
 		if (converter && converter->finish)
 		{
+			const timing::scoped_bucket b(phase_acc, "converter_finish");
 			converter->finish(zone->name);
 		}
-		ZONETOOL_INFO("Zone \"%s\" dumped to %s", zone->name.data(), filesystem::get_dump_path().data());
+		phase_acc.print_summary("h1 dump_zone phases");
+		asset_acc.print_summary("h1 dump_zone by asset type");
+		ZONETOOL_INFO("Zone \"%s\" dumped to %s (total %.2fs)", zone->name.data(), filesystem::get_dump_path().data(), total_timer.elapsed_seconds());
 	}
 
 	void dump_map(const std::filesystem::path& zone_folder, const std::string& map, const converter* converter, const bool skip_common)

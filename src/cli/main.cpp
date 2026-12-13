@@ -246,6 +246,7 @@ namespace zonetool::cli
 
 int main(const int argc, char** argv)
 {
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	zonetool::cli::install_crash_handler();
 	return zonetool::cli::main(argc, argv);
 }

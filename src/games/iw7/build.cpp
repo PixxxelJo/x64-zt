@@ -4,6 +4,7 @@
 
 #include <formats/csv.hpp>
 
+#include <timing.hpp>
 #include <utils/flags.hpp>
 
 namespace zonetool::iw7
@@ -24,6 +25,8 @@ namespace zonetool::iw7
 
 	namespace
 	{
+		timing::accumulator g_build_acc;
+
 		struct build_context
 		{
 			std::filesystem::path zone_folder;
@@ -161,6 +164,7 @@ namespace zonetool::iw7
 
 		void require_zone(build_context& context, const std::string_view name)
 		{
+			const timing::scoped_bucket b(g_build_acc, "require_zone");
 			const auto path = context.zone_folder / std::filesystem::path(name).replace_extension(".ff");
 			ZONETOOL_INFO("Loading required zone \"%s\"...", path.string().data());
 			context.required_zones.emplace_back(load_zone(path));
@@ -317,6 +321,8 @@ namespace zonetool::iw7
 
 	void build_zone(const std::filesystem::path& zone_folder, const std::string& name)
 	{
+		const timing::scoped_timer total_timer("build_zone");
+		g_build_acc.reset();
 		clear_build_state();
 		const auto _ = gsl::finally(clear_build_state);
 
@@ -329,7 +335,10 @@ namespace zonetool::iw7
 		build_context context{.zone_folder = zone_folder, .fastfile = name, .zone = zone.get()};
 
 		const auto search_paths = filesystem::get_search_paths();
-		parse_csv(context, name);
+		{
+			const timing::scoped_bucket b(g_build_acc, "parse_csv_and_load_assets");
+			parse_csv(context, name);
+		}
 		filesystem::get_search_paths() = search_paths;
 
 		zone->add_asset_of_type("rawfile", name);
@@ -339,6 +348,12 @@ namespace zonetool::iw7
 		buffer.mode = ::game::iw7;
 		buffer.set_fields(XFILE_BLOCK_RUNTIME, 0xFFFFFFF000000000, static_cast<std::uint32_t>(-2),
 			static_cast<std::uint32_t>(-4), static_cast<std::uint32_t>(-3), static_cast<std::uint32_t>(-1));
-		zone->build(&buffer);
+		{
+			const timing::scoped_bucket b(g_build_acc, "zone_build");
+			zone->build(&buffer);
+		}
+
+		g_build_acc.print_summary("iw7 build_zone phases");
+		ZONETOOL_INFO("build_zone \"%s\" total %.2fs", name.data(), total_timer.elapsed_seconds());
 	}
 }

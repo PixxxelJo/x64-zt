@@ -5,7 +5,12 @@
 
 #include "assets/effect_material.hpp"
 #include "assets/particle_system.hpp"
+#include "assets/world_material_bake.hpp"
+#include "assets/xmodel.hpp"
 
+#include <DirectXPackedVector.h>
+#include <iw7/assets/particle_system.hpp>
+#include <t7/xpak.hpp>
 #include <utils/string.hpp>
 
 namespace zonetool::t7
@@ -218,6 +223,469 @@ namespace zonetool::t7
 				return out;
 			}
 
+			std::vector<placement> extract_flipbook_screens(const GfxWorld* world,
+				std::unordered_map<std::string, zonetool::iw7::ParticleSystemDef*>& vfx_defs,
+				std::set<std::string>& extra_rows,
+				utils::memory::allocator& allocator)
+			{
+				std::vector<placement> out;
+				const auto& screens = world_material::bake::flipbook_screens();
+				if (!world || !world->dpvs.smodelDrawInsts || screens.empty())
+				{
+					return out;
+				}
+
+				struct screen_quad
+				{
+					const world_material::bake::flipbook_screen* fb = nullptr;
+					float local_center[3] = {};
+					float local_u[3] = {};
+					float local_v[3] = {};
+					float local_n[3] = {};
+					float half_w = 0.0f;
+					float half_h = 0.0f;
+				};
+
+				const auto norm3 = [](float v[3]) -> float
+				{
+					const auto len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+					if (len > 1e-6f)
+					{
+						v[0] /= len;
+						v[1] /= len;
+						v[2] /= len;
+					}
+					return len;
+				};
+				const auto cross3 = [](const float a[3], const float b[3], float out_v[3])
+				{
+					out_v[0] = a[1] * b[2] - a[2] * b[1];
+					out_v[1] = a[2] * b[0] - a[0] * b[2];
+					out_v[2] = a[0] * b[1] - a[1] * b[0];
+				};
+				const auto dot3 = [](const float a[3], const float b[3]) -> float
+				{
+					return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+				};
+				const auto rot_axis = [](const zonetool::t7::vec3_t axis[3], const float v[3], float out_v[3])
+				{
+					for (auto c = 0; c < 3; c++)
+					{
+						out_v[c] = v[0] * axis[0][c] + v[1] * axis[1][c] + v[2] * axis[2][c];
+					}
+				};
+
+				std::unordered_map<const XModel*, std::vector<screen_quad>> model_quads;
+				const auto extract_model = [&](const XModel* model) -> const std::vector<screen_quad>&
+				{
+					auto it = model_quads.find(model);
+					if (it != model_quads.end())
+					{
+						return it->second;
+					}
+					auto& quads = model_quads[model];
+					const auto lods = xmodel::lod_meshes(model);
+					if (lods.empty())
+					{
+						return quads;
+					}
+					auto* mesh = lods[0].first;
+					const auto& mats = lods[0].second;
+					if (!mesh || !mesh->shared || !mesh->shared->dataSize || !mesh->surfs)
+					{
+						return quads;
+					}
+					std::vector<std::uint8_t> streamed;
+					const byte* data = nullptr;
+					if ((mesh->shared->flags & 0x1) == 0)
+					{
+						data = mesh->shared->data;
+					}
+					else
+					{
+						streamed = xpak::read(mesh->xpakEntry.key, mesh->shared->dataSize);
+						data = streamed.empty() ? nullptr : streamed.data();
+					}
+					if (!data)
+					{
+						return quads;
+					}
+
+					const auto surf_count = std::min<std::size_t>(mesh->numSurfs, mats.size());
+					for (std::size_t s = 0; s < surf_count; s++)
+					{
+						const auto fb_it = screens.find(mats[s]);
+						if (fb_it == screens.end())
+						{
+							continue;
+						}
+						const auto& surf = mesh->surfs[s];
+						if (!surf.vertCount || !surf.triCount)
+						{
+							continue;
+						}
+						const auto* verts = reinterpret_cast<const GfxStreamVertex*>(data + surf.shared->vertsOffset + surf.baseVertOffset * sizeof(GfxStreamVertex));
+						const auto* positions = reinterpret_cast<const vec3_t*>(data + surf.shared->posOffset + surf.baseVertOffset * sizeof(vec3_t));
+						const auto* indices = reinterpret_cast<const GfxStreamFace*>(data + surf.shared->indicesOffset + surf.baseIndexOffset * 2);
+
+						std::vector<std::vector<unsigned int>> adj(surf.vertCount);
+						for (auto t = 0u; t < surf.triCount; t++)
+						{
+							const auto& f = indices[t];
+							if (f.Index1 >= surf.vertCount || f.Index2 >= surf.vertCount || f.Index3 >= surf.vertCount)
+							{
+								continue;
+							}
+							adj[f.Index1].push_back(t);
+							adj[f.Index2].push_back(t);
+							adj[f.Index3].push_back(t);
+						}
+
+						std::vector<bool> visited(surf.triCount, false);
+						for (auto t0 = 0u; t0 < surf.triCount; t0++)
+						{
+							if (visited[t0])
+							{
+								continue;
+							}
+							std::vector<unsigned int> comp_tris;
+							std::vector<unsigned int> queue_tris = { t0 };
+							visited[t0] = true;
+							while (!queue_tris.empty())
+							{
+								const auto cur = queue_tris.back();
+								queue_tris.pop_back();
+								comp_tris.push_back(cur);
+								const auto& f = indices[cur];
+								for (const auto v : { f.Index1, f.Index2, f.Index3 })
+								{
+									if (v >= surf.vertCount) continue;
+									for (const auto nb : adj[v])
+									{
+										if (!visited[nb])
+										{
+											visited[nb] = true;
+											queue_tris.push_back(nb);
+										}
+									}
+								}
+							}
+
+							float best_area = 0.0f;
+							unsigned int best_tri = comp_tris[0];
+							float face_n[3] = {};
+							for (const auto ti : comp_tris)
+							{
+								const auto& f = indices[ti];
+								const float e1[3] = { positions[f.Index2][0] - positions[f.Index1][0], positions[f.Index2][1] - positions[f.Index1][1], positions[f.Index2][2] - positions[f.Index1][2] };
+								const float e2[3] = { positions[f.Index3][0] - positions[f.Index1][0], positions[f.Index3][1] - positions[f.Index1][1], positions[f.Index3][2] - positions[f.Index1][2] };
+								float cn[3] = {};
+								cross3(e1, e2, cn);
+								const auto area = std::sqrt(dot3(cn, cn));
+								if (area > best_area)
+								{
+									best_area = area;
+									best_tri = ti;
+									face_n[0] = cn[0] / area;
+									face_n[1] = cn[1] / area;
+									face_n[2] = cn[2] / area;
+								}
+							}
+							if (best_area < 1.0f)
+							{
+								continue;
+							}
+
+							bool planar = true;
+							for (const auto ti : comp_tris)
+							{
+								const auto& f = indices[ti];
+								const float e1[3] = { positions[f.Index2][0] - positions[f.Index1][0], positions[f.Index2][1] - positions[f.Index1][1], positions[f.Index2][2] - positions[f.Index1][2] };
+								const float e2[3] = { positions[f.Index3][0] - positions[f.Index1][0], positions[f.Index3][1] - positions[f.Index1][1], positions[f.Index3][2] - positions[f.Index1][2] };
+								float cn[3] = {};
+								cross3(e1, e2, cn);
+								if (norm3(cn) > 1e-4f && dot3(cn, face_n) < 0.85f)
+								{
+									planar = false;
+									break;
+								}
+							}
+							if (!planar)
+							{
+								continue;
+							}
+
+							const auto& bt = indices[best_tri];
+							const float p0[3] = { positions[bt.Index1][0], positions[bt.Index1][1], positions[bt.Index1][2] };
+							const float p1[3] = { positions[bt.Index2][0], positions[bt.Index2][1], positions[bt.Index2][2] };
+							const float p2[3] = { positions[bt.Index3][0], positions[bt.Index3][1], positions[bt.Index3][2] };
+							const float u0 = DirectX::PackedVector::XMConvertHalfToFloat(verts[bt.Index1].UVUPosition);
+							const float v0 = DirectX::PackedVector::XMConvertHalfToFloat(verts[bt.Index1].UVVPosition);
+							const float u1 = DirectX::PackedVector::XMConvertHalfToFloat(verts[bt.Index2].UVUPosition);
+							const float v1 = DirectX::PackedVector::XMConvertHalfToFloat(verts[bt.Index2].UVVPosition);
+							const float u2 = DirectX::PackedVector::XMConvertHalfToFloat(verts[bt.Index3].UVUPosition);
+							const float v2 = DirectX::PackedVector::XMConvertHalfToFloat(verts[bt.Index3].UVVPosition);
+							const float du1 = u1 - u0, dv1 = v1 - v0;
+							const float du2 = u2 - u0, dv2 = v2 - v0;
+							const float det = du1 * dv2 - du2 * dv1;
+							if (std::fabs(det) < 1e-8f)
+							{
+								continue;
+							}
+							const float inv_det = 1.0f / det;
+							float u_ax[3] = {}, v_up[3] = {};
+							for (auto c = 0; c < 3; c++)
+							{
+								const float e1 = p1[c] - p0[c];
+								const float e2 = p2[c] - p0[c];
+								u_ax[c] = (e1 * dv2 - e2 * dv1) * inv_det;
+								v_up[c] = -((e2 * du1 - e1 * du2) * inv_det);
+							}
+							if (norm3(u_ax) < 1e-4f || norm3(v_up) < 1e-4f)
+							{
+								continue;
+							}
+							const auto uv_dot = dot3(v_up, u_ax);
+							for (auto c = 0; c < 3; c++)
+							{
+								v_up[c] -= u_ax[c] * uv_dot;
+							}
+							if (norm3(v_up) < 1e-4f)
+							{
+								continue;
+							}
+							float n_ax[3] = {};
+							cross3(v_up, u_ax, n_ax);
+							if (norm3(n_ax) < 1e-4f)
+							{
+								continue;
+							}
+							if (dot3(n_ax, face_n) < 0.0f)
+							{
+								n_ax[0] = -n_ax[0];
+								n_ax[1] = -n_ax[1];
+								n_ax[2] = -n_ax[2];
+							}
+
+							float u_min = FLT_MAX, u_max = -FLT_MAX, v_min = FLT_MAX, v_max = -FLT_MAX, n_sum = 0.0f;
+							std::unordered_set<unsigned short> comp_verts;
+							for (const auto ti : comp_tris)
+							{
+								comp_verts.insert(indices[ti].Index1);
+								comp_verts.insert(indices[ti].Index2);
+								comp_verts.insert(indices[ti].Index3);
+							}
+							for (const auto vi : comp_verts)
+							{
+								const float p[3] = { positions[vi][0], positions[vi][1], positions[vi][2] };
+								u_min = std::min(u_min, dot3(p, u_ax));
+								u_max = std::max(u_max, dot3(p, u_ax));
+								v_min = std::min(v_min, dot3(p, v_up));
+								v_max = std::max(v_max, dot3(p, v_up));
+								n_sum += dot3(p, n_ax);
+							}
+							const auto u_mid = 0.5f * (u_min + u_max);
+							const auto v_mid = 0.5f * (v_min + v_max);
+							const auto n_mid = n_sum / static_cast<float>(comp_verts.size());
+
+							screen_quad q{};
+							q.fb = &fb_it->second;
+							q.half_w = 0.5f * (u_max - u_min);
+							q.half_h = 0.5f * (v_max - v_min);
+							for (auto c = 0; c < 3; c++)
+							{
+								q.local_center[c] = u_ax[c] * u_mid + v_up[c] * v_mid + n_ax[c] * n_mid;
+								q.local_u[c] = u_ax[c];
+								q.local_v[c] = v_up[c];
+								q.local_n[c] = n_ax[c];
+							}
+							if (q.half_w > 0.5f && q.half_h > 0.5f)
+							{
+								quads.push_back(q);
+							}
+						}
+					}
+					return quads;
+				};
+
+				const auto build_curve = [&](const float val) -> zonetool::iw7::ParticleCurveDef
+				{
+					zonetool::iw7::ParticleCurveDef c{};
+					c.scale = std::max(std::fabs(val), 1.0f);
+					c.numControlPoints = 2;
+					c.controlPoints = allocator.allocate_array<zonetool::iw7::ParticleCurveControlPointDef>(2);
+					c.controlPoints[0] = { 0.0f, val / c.scale, 0.0f };
+					c.controlPoints[1] = { 1.0f, val / c.scale, 1.0f };
+					return c;
+				};
+
+				for (auto i = 0u; i < world->dpvs.smodelCount; i++)
+				{
+					const auto& inst = world->dpvs.smodelDrawInsts[i];
+					if (!inst.model)
+					{
+						continue;
+					}
+					const auto& quads = extract_model(inst.model);
+					for (const auto& q : quads)
+					{
+						float wc[3] = {}, wu[3] = {}, wv[3] = {}, wn[3] = {};
+						rot_axis(inst.placement.axis, q.local_center, wc);
+						rot_axis(inst.placement.axis, q.local_u, wu);
+						rot_axis(inst.placement.axis, q.local_v, wv);
+						rot_axis(inst.placement.axis, q.local_n, wn);
+						norm3(wu);
+						norm3(wv);
+						norm3(wn);
+
+						const auto hw = q.half_w * inst.placement.scale;
+						const auto hh = q.half_h * inst.placement.scale;
+						const std::string key = utils::string::va("%s_%.1f_%.1f", q.fb->vfx_material.data(), hw, hh);
+						auto hash = 2166136261u;
+						for (const char* p = key.data(); *p; p++)
+						{
+							hash = (hash ^ static_cast<unsigned char>(*p)) * 16777619u;
+						}
+						const std::string short_name = utils::string::va("flip_%08x", hash);
+						const auto bo3_key = "flip/" + short_name;
+
+						if (!vfx_defs.contains(bo3_key))
+						{
+							auto* sys = allocator.allocate<zonetool::iw7::ParticleSystemDef>();
+							sys->name = allocator.duplicate_string(iw7_effect_name(bo3_key));
+							sys->flags = zonetool::iw7::PARTICLE_SYSTEM_DEF_FLAG_HAS_SPRITES | zonetool::iw7::PARTICLE_SYSTEM_DEF_FLAG_KILL_STOPPED_INFINITE_EFFECTS;
+							sys->version = 15;
+							sys->occlusionOverrideEmitterIndex = -1;
+							sys->phaseOptions = zonetool::iw7::PARTICLE_PHASE_OPTION_PHASE_NEVER;
+							sys->drawFrustumCullRadius = -1.0f;
+							sys->updateFrustumCullRadius = -1.0f;
+							sys->sunDistance = 100000.0f;
+							sys->editorRotation.v[3] = 1.0f;
+							sys->numEmitters = 1;
+							sys->emitterDefs = allocator.allocate<zonetool::iw7::ParticleEmitterDef>();
+							auto& em = sys->emitterDefs[0];
+							em.flags = zonetool::iw7::PARTICLE_EMITTER_DEF_FLAG_USE_BURST_MODE;
+							em.particleSpawnRate = { 1.0f, 1.0f };
+							em.particleBurstCount = { 1, 1 };
+							em.particleCountMax = 1;
+							em.particleLife = { 3600.0f, 3600.0f };
+							em.unk2 = 100.0f;
+							em.numStates = 1;
+							em.stateDefs = allocator.allocate<zonetool::iw7::ParticleStateDef>();
+							auto& st = em.stateDefs[0];
+							st.elementType = zonetool::iw7::PARTICLE_ELEMENT_TYPE_ORIENTED_SPRITE;
+							st.flags = zonetool::iw7::PARTICLE_STATE_DEF_FLAG_IS_SPRITE | 0x400 | 0x1000000;
+							st.moduleGroupDefs = allocator.allocate_array<zonetool::iw7::ParticleModuleGroupDef>(zonetool::iw7::PARTICLE_MODULE_GROUP_COUNT);
+
+							auto* init_mods = allocator.allocate_array<zonetool::iw7::ParticleModuleDef>(6);
+							auto m_idx = 0u;
+							auto add_init = [&](const zonetool::iw7::ParticleModuleType type) -> zonetool::iw7::ParticleModuleDef&
+							{
+								auto& m = init_mods[m_idx++];
+								m = {};
+								m.moduleType = type;
+								m.moduleData.moduleBase.type = type;
+								m.moduleData.moduleBase.m_flags = 0;
+								return m;
+							};
+							{
+								auto& m = add_init(zonetool::iw7::PARTICLE_MODULE_INIT_SPAWN);
+								auto& c = m.moduleData.initSpawn.m_curves[0];
+								c.scale = 1.0f;
+								c.numControlPoints = 3;
+								c.controlPoints = allocator.allocate_array<zonetool::iw7::ParticleCurveControlPointDef>(3);
+								c.controlPoints[0] = { 0.0f, 1.0f, 0.0f };
+								c.controlPoints[1] = { 0.75f, 1.0f, 1.0f / 0.75f };
+								c.controlPoints[2] = { 1.0f, 0.0f, 1.0f / 0.25f };
+							}
+							{
+								auto& m = add_init(zonetool::iw7::PARTICLE_MODULE_INIT_MATERIAL);
+								auto* mat = allocator.allocate<zonetool::iw7::Material>();
+								mat->name = allocator.duplicate_string(q.fb->vfx_material);
+								m.moduleData.initMaterial.m_linkedAssetList.numAssets = 1;
+								m.moduleData.initMaterial.m_linkedAssetList.assetList = allocator.allocate<zonetool::iw7::ParticleLinkedAssetDef>();
+								m.moduleData.initMaterial.m_linkedAssetList.assetList[0].material = mat;
+							}
+							{
+								auto& m = add_init(zonetool::iw7::PARTICLE_MODULE_INIT_ATTRIBUTES);
+								m.moduleData.initAttributes.m_sizeMin = { hw, hh, 1.0f };
+								m.moduleData.initAttributes.m_sizeMax = { hw, hh, 1.0f };
+								m.moduleData.initAttributes.m_colorMin = { 1.0f, 1.0f, 1.0f, 1.0f };
+								m.moduleData.initAttributes.m_colorMax = { 1.0f, 1.0f, 1.0f, 1.0f };
+							}
+							{
+								auto& m = add_init(zonetool::iw7::PARTICLE_MODULE_INIT_ORIENTED_SPRITE);
+								m.moduleData.initOrientedSprite.m_orientationQuat = { -0.5f, 0.5f, -0.5f, 0.5f };
+							}
+							{
+								auto& m = add_init(zonetool::iw7::PARTICLE_MODULE_INIT_ATLAS);
+								m.moduleData.initAtlas.m_playRate = std::max(1, static_cast<int>(std::lround(q.fb->fps)));
+								m.moduleData.initAtlas.m_startFrame = 0;
+								m.moduleData.initAtlas.m_loopCount = -1;
+							}
+							{
+								auto& m = add_init(zonetool::iw7::PARTICLE_MODULE_INIT_RELATIVE_VELOCITY);
+								m.moduleData.initRelativeVelocity.m_velocityType = zonetool::iw7::PARTICLE_RELATIVE_VELOCITY_TYPE_LOCAL;
+							}
+							st.moduleGroupDefs[zonetool::iw7::PARTICLE_MODULE_GROUP_INIT].numModules = m_idx;
+							st.moduleGroupDefs[zonetool::iw7::PARTICLE_MODULE_GROUP_INIT].moduleDefs = init_mods;
+
+							auto* upd_mods = allocator.allocate_array<zonetool::iw7::ParticleModuleDef>(2);
+							upd_mods[0] = {};
+							upd_mods[0].moduleType = zonetool::iw7::PARTICLE_MODULE_EMISSIVE_GRAPH;
+							upd_mods[0].moduleData.moduleBase.type = zonetool::iw7::PARTICLE_MODULE_EMISSIVE_GRAPH;
+							upd_mods[0].moduleData.moduleBase.m_flags = 0;
+							upd_mods[0].moduleData.emissiveGraph.firstCurve = false;
+							upd_mods[0].moduleData.emissiveGraph.m_curves[0] = build_curve(1.0f);
+							upd_mods[0].moduleData.emissiveGraph.m_curves[1] = build_curve(1.0f);
+							upd_mods[1] = {};
+							upd_mods[1].moduleType = zonetool::iw7::PARTICLE_MODULE_SIZE_GRAPH;
+							upd_mods[1].moduleData.moduleBase.type = zonetool::iw7::PARTICLE_MODULE_SIZE_GRAPH;
+							upd_mods[1].moduleData.moduleBase.m_flags = 0;
+							upd_mods[1].moduleData.sizeGraph.firstCurve = false;
+							upd_mods[1].moduleData.sizeGraph.m_curves[0] = build_curve(hw);
+							upd_mods[1].moduleData.sizeGraph.m_curves[3] = build_curve(hw);
+							upd_mods[1].moduleData.sizeGraph.m_curves[1] = build_curve(hh);
+							upd_mods[1].moduleData.sizeGraph.m_curves[4] = build_curve(hh);
+							upd_mods[1].moduleData.sizeGraph.m_curves[2] = build_curve(0.0f);
+							upd_mods[1].moduleData.sizeGraph.m_curves[5] = build_curve(0.0f);
+							st.moduleGroupDefs[zonetool::iw7::PARTICLE_MODULE_GROUP_UPDATE].numModules = 2;
+							st.moduleGroupDefs[zonetool::iw7::PARTICLE_MODULE_GROUP_UPDATE].moduleDefs = upd_mods;
+
+							vfx_defs.emplace(bo3_key, sys);
+							extra_rows.insert("material," + q.fb->vfx_material);
+							extra_rows.insert("image," + q.fb->sheet_image);
+						}
+
+						placement p{};
+						p.effect = bo3_key;
+						for (auto c = 0; c < 3; c++)
+						{
+							p.origin[c] = inst.placement.origin[c] + wc[c] * inst.placement.scale + wn[c] * 0.35f;
+						}
+						const float left[3] = { -wu[0], -wu[1], -wu[2] };
+						constexpr float rad_to_deg = 180.0f / 3.14159265358979f;
+						const auto xy = std::sqrt(wn[0] * wn[0] + wn[1] * wn[1]);
+						if (xy > 1e-5f)
+						{
+							p.angles[0] = std::atan2(-wn[2], xy) * rad_to_deg;
+							p.angles[1] = std::atan2(wn[1], wn[0]) * rad_to_deg;
+							p.angles[2] = std::atan2((wn[0] * wn[0] + wn[1] * wn[1]) * left[2] - wn[2] * (left[0] * wn[0] + left[1] * wn[1]),
+								(wn[0] * left[1] - wn[1] * left[0])) * rad_to_deg;
+						}
+						else
+						{
+							p.angles[0] = wn[2] > 0.0f ? -90.0f : 90.0f;
+							p.angles[1] = std::atan2(-left[0], left[1]) * rad_to_deg;
+							p.angles[2] = 0.0f;
+						}
+						p.delay_ms = 0;
+						out.push_back(std::move(p));
+					}
+				}
+				return out;
+			}
+
 			std::string number(const float v)
 			{
 				return utils::string::va("%g", v);
@@ -274,9 +742,9 @@ namespace zonetool::t7
 			return out;
 		}
 
-		std::vector<std::string> convert(const std::vector<map_entities::entity>& ents, const std::string& map)
+		std::vector<std::string> convert(const std::vector<map_entities::entity>& ents, const std::string& map, const GfxWorld* world)
 		{
-			const auto placed = placements(ents, true);
+			auto placed = placements(ents, true);
 			auto seeds = placed;
 			if (const auto* names = option("script_effects"))
 			{
@@ -310,6 +778,21 @@ namespace zonetool::t7
 			}
 			effect_material::write_all();
 
+			utils::memory::allocator flip_allocator;
+			std::unordered_map<std::string, zonetool::iw7::ParticleSystemDef*> flip_defs;
+			std::set<std::string> flip_rows;
+			const auto flip_placed = extract_flipbook_screens(world, flip_defs, flip_rows, flip_allocator);
+			for (const auto& [name, sys] : flip_defs)
+			{
+				zonetool::iw7::particle_system::dump(sys);
+			}
+			placed.insert(placed.end(), flip_placed.begin(), flip_placed.end());
+			if (!flip_placed.empty())
+			{
+				ZONETOOL_INFO("map effects: %zu native flipbook screen overlays (%zu unique VFX) placed",
+					flip_placed.size(), flip_defs.size());
+			}
+
 			std::map<std::string, std::string> ids;
 			std::map<std::string, unsigned int> base_count;
 			for (const auto& p : seeds)
@@ -318,6 +801,14 @@ namespace zonetool::t7
 				{
 					ids[p.effect] = "";
 					base_count[p.effect.substr(p.effect.find_last_of('/') + 1)]++;
+				}
+			}
+			for (const auto& [name, _] : flip_defs)
+			{
+				if (!ids.contains(name))
+				{
+					ids[name] = "";
+					base_count[name.substr(name.find_last_of('/') + 1)]++;
 				}
 			}
 			for (auto& [name, id] : ids)
@@ -350,6 +841,10 @@ namespace zonetool::t7
 			}
 
 			std::vector<std::string> rows;
+			for (const auto& r : flip_rows)
+			{
+				rows.push_back(r);
+			}
 			const auto lights = std::ranges::any_of(effects, [](const FxEffectDef* effect)
 			{
 				const auto count = effect->elemDefCountLooping + effect->elemDefCountOneShot + effect->elemDefCountEmission;

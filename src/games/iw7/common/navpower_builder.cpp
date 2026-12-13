@@ -1,4 +1,6 @@
 #include <std_include.hpp>
+#include <parallel.hpp>
+#include <timing.hpp>
 #include "iw7.hpp"
 #include "navpower_builder.hpp"
 
@@ -58,35 +60,99 @@ namespace zonetool::iw7
 				return true;
 			}
 
-			bool segment_hits(const triangle& tri, const float* from, const float* to)
+			struct tri_accel
 			{
-				const auto* a = tri.verts[0];
+				float min_x, max_x;
+				float min_y, max_y;
+				float min_z, max_z;
+				float a[3];
+				float e1[3];
+				float e2[3];
+				float nz;
+			};
+
+			std::vector<tri_accel> build_tri_accel(const std::vector<triangle>& triangles)
+			{
+				std::vector<tri_accel> out(triangles.size());
+				zonetool::parallel::for_each(triangles.size(), 1024, [&](const std::size_t begin, const std::size_t end)
+				{
+					for (auto i = begin; i < end; i++)
+					{
+						const auto& tri = triangles[i];
+						auto& d = out[i];
+						const auto* a = tri.verts[0];
+						const auto* b = tri.verts[1];
+						const auto* c = tri.verts[2];
+
+						d.min_x = std::min({ a[0], b[0], c[0] });
+						d.max_x = std::max({ a[0], b[0], c[0] });
+						d.min_y = std::min({ a[1], b[1], c[1] });
+						d.max_y = std::max({ a[1], b[1], c[1] });
+						d.min_z = std::min({ a[2], b[2], c[2] });
+						d.max_z = std::max({ a[2], b[2], c[2] });
+
+						for (int k = 0; k < 3; k++)
+						{
+							d.a[k] = a[k];
+							d.e1[k] = b[k] - a[k];
+							d.e2[k] = c[k] - a[k];
+						}
+
+						const float nx = d.e1[1] * d.e2[2] - d.e1[2] * d.e2[1];
+						const float ny = d.e1[2] * d.e2[0] - d.e1[0] * d.e2[2];
+						const float nz = d.e1[0] * d.e2[1] - d.e1[1] * d.e2[0];
+						const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+						d.nz = len > 0.0f ? nz / len : 0.0f;
+					}
+				});
+				return out;
+			}
+
+			bool segment_hits(const tri_accel& tri, const float* from, const float* to)
+			{
+				const float seg_min_z = std::min(from[2], to[2]);
+				const float seg_max_z = std::max(from[2], to[2]);
+				if (seg_max_z < tri.min_z || seg_min_z > tri.max_z)
+				{
+					return false;
+				}
+				const float seg_min_x = std::min(from[0], to[0]);
+				const float seg_max_x = std::max(from[0], to[0]);
+				if (seg_max_x < tri.min_x || seg_min_x > tri.max_x)
+				{
+					return false;
+				}
+				const float seg_min_y = std::min(from[1], to[1]);
+				const float seg_max_y = std::max(from[1], to[1]);
+				if (seg_max_y < tri.min_y || seg_min_y > tri.max_y)
+				{
+					return false;
+				}
+
 				const float dir[3] = { to[0] - from[0], to[1] - from[1], to[2] - from[2] };
-				const float e1[3] = { tri.verts[1][0] - a[0], tri.verts[1][1] - a[1], tri.verts[1][2] - a[2] };
-				const float e2[3] = { tri.verts[2][0] - a[0], tri.verts[2][1] - a[1], tri.verts[2][2] - a[2] };
-				const float p[3] = { dir[1] * e2[2] - dir[2] * e2[1], dir[2] * e2[0] - dir[0] * e2[2], dir[0] * e2[1] - dir[1] * e2[0] };
-				const auto det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+				const float p[3] = { dir[1] * tri.e2[2] - dir[2] * tri.e2[1], dir[2] * tri.e2[0] - dir[0] * tri.e2[2], dir[0] * tri.e2[1] - dir[1] * tri.e2[0] };
+				const auto det = tri.e1[0] * p[0] + tri.e1[1] * p[1] + tri.e1[2] * p[2];
 				if (std::abs(det) < 1e-8f)
 				{
 					return false;
 				}
 
 				const auto inv_det = 1.0f / det;
-				const float s[3] = { from[0] - a[0], from[1] - a[1], from[2] - a[2] };
+				const float s[3] = { from[0] - tri.a[0], from[1] - tri.a[1], from[2] - tri.a[2] };
 				const auto u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) * inv_det;
 				if (u < 0.0f || u > 1.0f)
 				{
 					return false;
 				}
 
-				const float q[3] = { s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2], s[0] * e1[1] - s[1] * e1[0] };
+				const float q[3] = { s[1] * tri.e1[2] - s[2] * tri.e1[1], s[2] * tri.e1[0] - s[0] * tri.e1[2], s[0] * tri.e1[1] - s[1] * tri.e1[0] };
 				const auto v = (dir[0] * q[0] + dir[1] * q[1] + dir[2] * q[2]) * inv_det;
 				if (v < 0.0f || u + v > 1.0f)
 				{
 					return false;
 				}
 
-				const auto t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv_det;
+				const auto t = (tri.e2[0] * q[0] + tri.e2[1] * q[1] + tri.e2[2] * q[2]) * inv_det;
 				return t >= 0.0f && t <= 1.0f;
 			}
 
@@ -181,53 +247,89 @@ namespace zonetool::iw7
 				grid.height = static_cast<int>(buckets.height * buckets.bucket_size / cell_size) + 1;
 				grid.cell_spans.resize(static_cast<std::size_t>(grid.width) * grid.height);
 
-				std::vector<column_hit> hits;
-				for (auto cy = 0; cy < grid.height; cy++)
+				std::vector<float> tri_nz(triangles.size());
+				zonetool::parallel::for_each(triangles.size(), 1024, [&](const std::size_t begin, const std::size_t end)
 				{
-					for (auto cx = 0; cx < grid.width; cx++)
+					for (auto i = begin; i < end; i++)
 					{
-						const auto x = grid.origin[0] + (cx + 0.5f) * cell_size;
-						const auto y = grid.origin[1] + (cy + 0.5f) * cell_size;
-						const auto* bucket = bucket_at(buckets, x, y);
-						if (!bucket)
-						{
-							continue;
-						}
+						tri_nz[i] = normal_z(triangles[i]);
+					}
+				});
 
-						hits.clear();
-						for (const auto index : *bucket)
-						{
-							float z;
-							if (height_at(triangles[index], x, y, z))
-							{
-								hits.push_back({ z, normal_z(triangles[index]) });
-							}
-						}
+				struct cell_span_entry
+				{
+					int cx;
+					float z;
+				};
+				std::vector<std::vector<cell_span_entry>> row_results(static_cast<std::size_t>(grid.height));
 
-						std::sort(hits.begin(), hits.end(), [](const column_hit& a, const column_hit& b)
+				zonetool::parallel::for_each(static_cast<std::size_t>(grid.height), 4, [&](const std::size_t y_begin, const std::size_t y_end)
+				{
+					std::vector<column_hit> hits;
+					for (auto cy = y_begin; cy < y_end; cy++)
+					{
+						auto& out = row_results[cy];
+						const auto y = grid.origin[1] + (static_cast<int>(cy) + 0.5f) * cell_size;
+						for (auto cx = 0; cx < grid.width; cx++)
 						{
-							return a.z < b.z;
-						});
-
-						auto last_z = -FLT_MAX;
-						for (const auto& hit : hits)
-						{
-							if (hit.normal_z < 0.7f || hit.z - last_z < 1.0f || floor_blocked(hits, hit.z))
+							const auto x = grid.origin[0] + (cx + 0.5f) * cell_size;
+							const auto* bucket = bucket_at(buckets, x, y);
+							if (!bucket)
 							{
 								continue;
 							}
 
-							last_z = hit.z;
-							grid.cell_spans[static_cast<std::size_t>(cy) * grid.width + cx].push_back(static_cast<int>(grid.spans.size()));
-							grid.spans.push_back({ hit.z, { -1, -1, -1, -1 } });
+							hits.clear();
+							for (const auto index : *bucket)
+							{
+								float z;
+								if (height_at(triangles[index], x, y, z))
+								{
+									hits.push_back({ z, tri_nz[static_cast<std::size_t>(index)] });
+								}
+							}
+
+							std::sort(hits.begin(), hits.end(), [](const column_hit& a, const column_hit& b)
+							{
+								return a.z < b.z;
+							});
+
+							auto last_z = -FLT_MAX;
+							for (const auto& hit : hits)
+							{
+								if (hit.normal_z < 0.7f || hit.z - last_z < 1.0f || floor_blocked(hits, hit.z))
+								{
+									continue;
+								}
+
+								last_z = hit.z;
+								out.push_back({ cx, hit.z });
+							}
 						}
+					}
+				});
+
+				std::size_t total_spans = 0;
+				for (const auto& r : row_results)
+				{
+					total_spans += r.size();
+				}
+				grid.spans.reserve(total_spans);
+
+				for (auto cy = 0; cy < grid.height; cy++)
+				{
+					const auto row_offset = static_cast<std::size_t>(cy) * grid.width;
+					for (const auto& entry : row_results[static_cast<std::size_t>(cy)])
+					{
+						grid.cell_spans[row_offset + entry.cx].push_back(static_cast<int>(grid.spans.size()));
+						grid.spans.push_back({ entry.z, { -1, -1, -1, -1 } });
 					}
 				}
 
 				return grid;
 			}
 
-			bool wall_between(const std::vector<triangle>& triangles, const triangle_buckets& buckets,
+			bool wall_between(const std::vector<tri_accel>& triangles, const triangle_buckets& buckets,
 				const float* from, const float* to)
 			{
 				const std::vector<int>* searched[2] = { bucket_at(buckets, from[0], from[1]), bucket_at(buckets, to[0], to[1]) };
@@ -240,7 +342,7 @@ namespace zonetool::iw7
 
 					for (const auto index : *searched[b])
 					{
-						if (segment_hits(triangles[index], from, to))
+						if (segment_hits(triangles[static_cast<std::size_t>(index)], from, to))
 						{
 							return true;
 						}
@@ -249,63 +351,91 @@ namespace zonetool::iw7
 				return false;
 			}
 
-			void link_spans(span_grid& grid, const std::vector<triangle>& triangles, const triangle_buckets& buckets)
+			void link_span_dir(span_grid& grid, const std::vector<tri_accel>& triangles, const triangle_buckets& buckets,
+				const int cy, const int dir)
 			{
-				for (auto cy = 0; cy < grid.height; cy++)
+				for (auto cx = 0; cx < grid.width; cx++)
 				{
-					for (auto cx = 0; cx < grid.width; cx++)
+					const auto nx = cx + direction_x[dir];
+					const auto ny = cy + direction_y[dir];
+					if (nx >= grid.width || ny >= grid.height)
 					{
-						for (const auto span_index : grid.cell_spans[static_cast<std::size_t>(cy) * grid.width + cx])
+						continue;
+					}
+
+					const auto& neighbor_cells = grid.cell_spans[static_cast<std::size_t>(ny) * grid.width + nx];
+					if (neighbor_cells.empty())
+					{
+						continue;
+					}
+
+					for (const auto span_index : grid.cell_spans[static_cast<std::size_t>(cy) * grid.width + cx])
+					{
+						auto& span = grid.spans[span_index];
+						auto best = -1;
+						auto best_dz = 18.0f;
+						for (const auto other : neighbor_cells)
 						{
-							for (auto dir = 0; dir < 2; dir++)
+							const auto dz = std::abs(grid.spans[other].z - span.z);
+							if (dz <= best_dz && grid.spans[other].links[dir + 2] < 0)
 							{
-								const auto nx = cx + direction_x[dir];
-								const auto ny = cy + direction_y[dir];
-								if (nx >= grid.width || ny >= grid.height)
-								{
-									continue;
-								}
-
-								auto& span = grid.spans[span_index];
-								auto best = -1;
-								auto best_dz = 18.0f; // agent step height
-								for (const auto other : grid.cell_spans[static_cast<std::size_t>(ny) * grid.width + nx])
-								{
-									const auto dz = std::abs(grid.spans[other].z - span.z);
-									if (dz <= best_dz && grid.spans[other].links[dir + 2] < 0)
-									{
-										best = other;
-										best_dz = dz;
-									}
-								}
-
-								if (best < 0)
-								{
-									continue;
-								}
-
-								const auto base_z = std::max(span.z, grid.spans[best].z);
-								auto blocked = false;
-								for (const auto clearance : { 20.0f, 40.0f, 64.0f })
-								{
-									const float from[3] = { grid.origin[0] + (cx + 0.5f) * grid.cell_size, grid.origin[1] + (cy + 0.5f) * grid.cell_size, base_z + clearance };
-									const float to[3] = { grid.origin[0] + (nx + 0.5f) * grid.cell_size, grid.origin[1] + (ny + 0.5f) * grid.cell_size, base_z + clearance };
-									if (wall_between(triangles, buckets, from, to))
-									{
-										blocked = true;
-										break;
-									}
-								}
-
-								if (!blocked)
-								{
-									span.links[dir] = best;
-									grid.spans[best].links[dir + 2] = span_index;
-								}
+								best = other;
+								best_dz = dz;
 							}
+						}
+
+						if (best < 0)
+						{
+							continue;
+						}
+
+						const auto base_z = std::max(span.z, grid.spans[best].z);
+						auto blocked = false;
+						for (const auto clearance : { 20.0f, 40.0f, 64.0f })
+						{
+							const float from[3] = { grid.origin[0] + (cx + 0.5f) * grid.cell_size, grid.origin[1] + (cy + 0.5f) * grid.cell_size, base_z + clearance };
+							const float to[3] = { grid.origin[0] + (nx + 0.5f) * grid.cell_size, grid.origin[1] + (ny + 0.5f) * grid.cell_size, base_z + clearance };
+							if (wall_between(triangles, buckets, from, to))
+							{
+								blocked = true;
+								break;
+							}
+						}
+
+						if (!blocked)
+						{
+							span.links[dir] = best;
+							grid.spans[best].links[dir + 2] = span_index;
 						}
 					}
 				}
+			}
+
+			void link_spans(span_grid& grid, const std::vector<tri_accel>& triangles, const triangle_buckets& buckets)
+			{
+				zonetool::parallel::for_each(static_cast<std::size_t>(grid.height), 4, [&](const std::size_t y_begin, const std::size_t y_end)
+				{
+					for (auto cy = y_begin; cy < y_end; cy++)
+					{
+						link_span_dir(grid, triangles, buckets, static_cast<int>(cy), 0);
+					}
+				});
+
+				zonetool::parallel::for_each(static_cast<std::size_t>((grid.height + 1) / 2), 4, [&](const std::size_t k_begin, const std::size_t k_end)
+				{
+					for (auto k = k_begin; k < k_end; k++)
+					{
+						link_span_dir(grid, triangles, buckets, static_cast<int>(k * 2), 1);
+					}
+				});
+
+				zonetool::parallel::for_each(static_cast<std::size_t>(grid.height / 2), 4, [&](const std::size_t k_begin, const std::size_t k_end)
+				{
+					for (auto k = k_begin; k < k_end; k++)
+					{
+						link_span_dir(grid, triangles, buckets, static_cast<int>(k * 2 + 1), 1);
+					}
+				});
 			}
 
 			void unlink_removed(span_grid& grid)
@@ -322,7 +452,7 @@ namespace zonetool::iw7
 				}
 			}
 
-			bool segment_blocked(const std::vector<triangle>& triangles, const triangle_buckets& buckets, const float* from, const float* to)
+			bool segment_blocked(const std::vector<tri_accel>& triangles, const triangle_buckets& buckets, const float* from, const float* to)
 			{
 				const auto bx0 = std::max(static_cast<int>(std::floor((std::min(from[0], to[0]) - buckets.origin[0]) / buckets.bucket_size)), 0);
 				const auto bx1 = std::min(static_cast<int>(std::floor((std::max(from[0], to[0]) - buckets.origin[0]) / buckets.bucket_size)), buckets.width - 1);
@@ -334,7 +464,7 @@ namespace zonetool::iw7
 					{
 						for (const auto index : buckets.triangles[static_cast<std::size_t>(by) * buckets.width + bx])
 						{
-							if (segment_hits(triangles[index], from, to))
+							if (segment_hits(triangles[static_cast<std::size_t>(index)], from, to))
 							{
 								return true;
 							}
@@ -411,64 +541,82 @@ namespace zonetool::iw7
 				return {};
 			}
 
-			std::vector<traversal> find_traversals(const span_grid& grid, const std::vector<triangle>& triangles, const triangle_buckets& buckets)
+			std::vector<traversal> find_traversals(const span_grid& grid, const std::vector<tri_accel>& triangles, const triangle_buckets& buckets)
 			{
 				const auto component = span_components(grid);
-				std::vector<traversal> traversals;
-				std::vector<std::pair<int, int>> traversal_components;
-				for (auto cy = 0; cy < grid.height; cy++)
+				struct row_candidate
 				{
-					for (auto cx = 0; cx < grid.width; cx++)
+					traversal trav;
+					std::pair<int, int> comp;
+				};
+				std::vector<std::vector<row_candidate>> row_candidates(static_cast<std::size_t>(grid.height));
+
+				zonetool::parallel::for_each(static_cast<std::size_t>(grid.height), 4, [&](const std::size_t y_begin, const std::size_t y_end)
+				{
+					for (auto cy = y_begin; cy < y_end; cy++)
 					{
-						for (const auto start : grid.cell_spans[static_cast<std::size_t>(cy) * grid.width + cx])
+						auto& out = row_candidates[cy];
+						for (auto cx = 0; cx < grid.width; cx++)
 						{
-							const auto& span = grid.spans[start];
-							for (auto dir = 0; dir < 4; dir++)
+							for (const auto start : grid.cell_spans[cy * grid.width + cx])
 							{
-								if (span.removed || span.links[dir] >= 0)
+								const auto& span = grid.spans[start];
+								for (auto dir = 0; dir < 4; dir++)
 								{
-									continue;
-								}
+									if (span.removed || span.links[dir] >= 0)
+									{
+										continue;
+									}
 
-								const auto landing = find_landing(grid, component, start, cx, cy, dir);
-								if (landing.span < 0)
-								{
-									continue;
-								}
+									const auto landing = find_landing(grid, component, start, cx, static_cast<int>(cy), dir);
+									if (landing.span < 0)
+									{
+										continue;
+									}
 
-								traversal result{};
-								result.start[0] = grid.origin[0] + (cx + 0.5f) * grid.cell_size;
-								result.start[1] = grid.origin[1] + (cy + 0.5f) * grid.cell_size;
-								result.start[2] = span.z;
-								result.end[0] = result.start[0] + direction_x[dir] * landing.step * grid.cell_size;
-								result.end[1] = result.start[1] + direction_y[dir] * landing.step * grid.cell_size;
-								result.end[2] = grid.spans[landing.span].z;
+									traversal result{};
+									result.start[0] = grid.origin[0] + (cx + 0.5f) * grid.cell_size;
+									result.start[1] = grid.origin[1] + (static_cast<int>(cy) + 0.5f) * grid.cell_size;
+									result.start[2] = span.z;
+									result.end[0] = result.start[0] + direction_x[dir] * landing.step * grid.cell_size;
+									result.end[1] = result.start[1] + direction_y[dir] * landing.step * grid.cell_size;
+									result.end[2] = grid.spans[landing.span].z;
 
-								const auto blocked_at = [&](const float height)
-								{
-									const float from[3] = { result.start[0], result.start[1], span.z + height };
-									const float to[3] = { result.end[0], result.end[1], span.z + height };
-									return segment_blocked(triangles, buckets, from, to);
-								};
-								if (!blocked_at(20.0f) || blocked_at(44.0f) || blocked_at(60.0f)) // jump_up_40 obstacle
-								{
-									continue;
-								}
+									const auto blocked_at = [&](const float height)
+									{
+										const float from[3] = { result.start[0], result.start[1], span.z + height };
+										const float to[3] = { result.end[0], result.end[1], span.z + height };
+										return segment_blocked(triangles, buckets, from, to);
+									};
+									if (!blocked_at(20.0f) || blocked_at(44.0f) || blocked_at(60.0f))
+									{
+										continue;
+									}
 
-								const std::pair<int, int> components{ component[start], component[landing.span] };
-								auto near_existing = false;
-								for (auto i = 0u; i < traversals.size() && !near_existing; i++)
-								{
-									const auto dx = traversals[i].start[0] - result.start[0];
-									const auto dy = traversals[i].start[1] - result.start[1];
-									near_existing = traversal_components[i] == components && dx * dx + dy * dy < 128.0f * 128.0f;
-								}
-								if (!near_existing)
-								{
-									traversals.push_back(result);
-									traversal_components.push_back(components);
+									out.push_back({ result, { component[start], component[landing.span] } });
 								}
 							}
+						}
+					}
+				});
+
+				std::vector<traversal> traversals;
+				std::vector<std::pair<int, int>> traversal_components;
+				for (const auto& candidates : row_candidates)
+				{
+					for (const auto& cand : candidates)
+					{
+						auto near_existing = false;
+						for (auto i = 0u; i < traversals.size() && !near_existing; i++)
+						{
+							const auto dx = traversals[i].start[0] - cand.trav.start[0];
+							const auto dy = traversals[i].start[1] - cand.trav.start[1];
+							near_existing = traversal_components[i] == cand.comp && dx * dx + dy * dy < 128.0f * 128.0f;
+						}
+						if (!near_existing)
+						{
+							traversals.push_back(cand.trav);
+							traversal_components.push_back(cand.comp);
 						}
 					}
 				}
@@ -1086,37 +1234,80 @@ namespace zonetool::iw7
 				return {};
 			}
 
-			const auto buckets = make_buckets(solid_triangles, 64.0f);
-			auto grid = make_spans(solid_triangles, buckets, 8.0f);
-			link_spans(grid, solid_triangles, buckets);
-			erode_spans(grid, 19.0f); // agent radius + half cell
-			if (seeds.empty())
+			timing::accumulator nav_acc;
+			std::vector<tri_accel> accel;
 			{
-				remove_small_islands(grid, 16);
-			}
-			else if (keep_seeded_spans(grid, seeds) == 0)
-			{
-				ZONETOOL_WARNING("navpower: no seed is on a floor span");
-				return {};
+				const timing::scoped_bucket b(nav_acc, "build_tri_accel");
+				accel = build_tri_accel(solid_triangles);
 			}
 
-			const auto rects = merge_rects(grid, 16, 10.0f);
+			triangle_buckets buckets;
+			{
+				const timing::scoped_bucket b(nav_acc, "make_buckets");
+				buckets = make_buckets(solid_triangles, 64.0f);
+			}
+
+			span_grid grid;
+			{
+				const timing::scoped_bucket b(nav_acc, "make_spans");
+				grid = make_spans(solid_triangles, buckets, 8.0f);
+			}
+
+			{
+				const timing::scoped_bucket b(nav_acc, "link_spans");
+				link_spans(grid, accel, buckets);
+			}
+
+			{
+				const timing::scoped_bucket b(nav_acc, "erode_spans");
+				erode_spans(grid, 19.0f);
+			}
+
+			{
+				const timing::scoped_bucket b(nav_acc, "keep_seeded");
+				if (seeds.empty())
+				{
+					remove_small_islands(grid, 16);
+				}
+				else if (keep_seeded_spans(grid, seeds) == 0)
+				{
+					ZONETOOL_WARNING("navpower: no seed is on a floor span");
+					return {};
+				}
+			}
+
+			const auto rects = [&]()
+			{
+				const timing::scoped_bucket b(nav_acc, "merge_rects");
+				return merge_rects(grid, 16, 10.0f);
+			}();
 			if (rects.empty())
 			{
 				return {};
 			}
 
 			std::vector<area_polygon> polygons;
-			polygons.reserve(rects.size());
-			for (const auto& rect : rects)
 			{
-				polygons.push_back(make_polygon(grid, rect));
+				const timing::scoped_bucket b(nav_acc, "polygons_portals");
+				polygons.reserve(rects.size());
+				for (const auto& rect : rects)
+				{
+					polygons.push_back(make_polygon(grid, rect));
+				}
+				assign_portals(polygons);
 			}
-			assign_portals(polygons);
 
 			navmesh_result result{};
-			result.traversals = find_traversals(grid, solid_triangles, buckets);
-			result.graph = write_resource(polygons);
+			{
+				const timing::scoped_bucket b(nav_acc, "find_traversals");
+				result.traversals = find_traversals(grid, accel, buckets);
+			}
+			{
+				const timing::scoped_bucket b(nav_acc, "write_resource");
+				result.graph = write_resource(polygons);
+			}
+
+			nav_acc.print_summary("navpower::build_graph");
 			ZONETOOL_INFO("navpower: %zu floor spans, %zu areas, %zu traversals", grid.spans.size(), polygons.size(), result.traversals.size());
 			return result;
 		}

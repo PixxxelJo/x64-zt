@@ -156,6 +156,7 @@ namespace zonetool::h1
 					{"mc_unlit",                               {"mo_unlit_replace_lin", "mo_unlit_replace_lin_ct"}},
 
 					{"wc_tools_r0c0ct0",                       {"w_tools_r0c0"}}, // wc_tools_r0c0
+					{"tools_cso_hss_b0c0ct0",                  {"wc_unlit_blend_lin_ndw_ua"}},
 
 					{"mc_shadowcaster",                        {"m_shadowcaster"}},
 					{"mc_shadowcaster_atest",                  {"m_shadowcaster"}},
@@ -261,6 +262,7 @@ namespace zonetool::h1
 					{2, 2},     // opaque
 					{3, 3},     // sky
 					{4, 4},     // ?
+					{5, 3},
 					{7, 7},		// decal bottom 1
 					{8, 8},		// decal bottom 2
 					{9, 9},		// decal bottom 3

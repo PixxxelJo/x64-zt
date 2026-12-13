@@ -718,9 +718,9 @@ namespace zonetool::t7
 						const auto sky_size = bank.worldfogskysize > 1000.0f ? bank.worldfogskysize : 65000.0f;
 						const auto fog_start = std::max(bank.atmospherehazebasedist, 0.0f);
 						const auto scale_dist = bank.atmospherehazefadedist > 100.0f ? bank.atmospherehazefadedist : (sky_size * 0.125f);
-						const auto fog_density = std::clamp(scale_dist / std::max(bank.atmospherefogdensity, 0.1f), 2500.0f, 30000.0f);
+						const auto fog_density = std::clamp((scale_dist * 1.40f) / std::max(bank.atmospherefogdensity, 0.1f), 2500.0f, 35000.0f);
 						const auto fog_opacity = std::clamp(bank.atmosphereextinctionstrength * 0.85f, 0.0f, 0.85f);
-						const auto fog_intensity = std::clamp(sun_luma * 0.059683f * std::max(bank.atmosphereinscatterstrength, 1.0f) * 0.75f, 0.05f, 50.0f);
+						const auto fog_intensity = std::clamp(sun_luma * 0.059683f * std::max(bank.atmosphereinscatterstrength, 1.0f) * 0.65f, 0.05f, 50.0f);
 						const auto haze_mix = bank.atmospherehazedensity > 0.0f ? 0.20f : 0.0f;
 						float col_srgb[3];
 						float sun_srgb[3];
@@ -1036,7 +1036,7 @@ namespace zonetool::t7
 				map_rows.emplace_back("gfx_map_trzone," + base);
 				map_rows.emplace_back("gfxlightmap,*lightmap0");
 
-				effect_rows = map_effects::convert(ents, base);
+				effect_rows = map_effects::convert(ents, base, gfx_world);
 			}
 
 			if (auto* nav_mesh = pending_navmesh.get(); nav_mesh && gfx_world)

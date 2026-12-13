@@ -16,6 +16,7 @@
 #include <iw7/zone/loader.hpp>
 
 #include <utils/io.hpp>
+#include <mutex>
 namespace zonetool::h1
 {
 	namespace converter::iw7
@@ -1355,6 +1356,8 @@ float4 main(ps_in input) : SV_TARGET
 
 			void dump_ocean_techsets()
 			{
+				static std::mutex ocean_mutex;
+				std::lock_guard lock(ocean_mutex);
 				static bool dumped = false;
 				if (dumped)
 				{

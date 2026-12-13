@@ -8,6 +8,7 @@ namespace zonetool::t7
 	{
 		std::vector<const XModel*> models(const std::vector<map_entities::entity>& ents);
 
-		std::vector<std::string> convert(const std::vector<map_entities::entity>& ents, const std::string& map);
+		std::vector<std::string> convert(const std::vector<map_entities::entity>& ents, const std::string& map,
+			const GfxWorld* world = nullptr);
 	}
 }

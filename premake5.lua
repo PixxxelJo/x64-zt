@@ -271,7 +271,8 @@ filter "platforms:x64"
 filter {}
 
 filter "configurations:Release"
-	optimize "Size"
+	optimize "Speed"
+	vectorextensions "AVX2"
 	buildoptions {"/bigobj"}
 	linkoptions {"/IGNORE:4702"}
 	defines {"NDEBUG"}

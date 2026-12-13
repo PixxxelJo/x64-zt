@@ -2,6 +2,12 @@
 #include "converter.hpp"
 
 #include <game.hpp>
+#include <timing.hpp>
+
+namespace image_compress
+{
+	void print_and_reset_stats();
+}
 #include <utils/compression.hpp>
 #include <utils/io.hpp>
 #include <utils/string.hpp>
@@ -14,6 +20,7 @@
 
 #include <algorithm>
 #include <map>
+#include <mutex>
 #include <ranges>
 #include <regex>
 #include <set>
@@ -1018,28 +1025,36 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 			case source::ASSET_TYPE_IMAGE:
 			{
 				const auto img = header_as<source::GfxImage>(header);
-				target::particle_system::mark_dumped_image(img->name);
+				{
+					static std::mutex mark_img_mutex;
+					std::lock_guard lock(mark_img_mutex);
+					target::particle_system::mark_dumped_image(img->name);
+				}
 				target::gfximage::dump(img);
 				break;
 			}
 			case source::ASSET_TYPE_MATERIAL:
 			{
 				const auto material = header_as<source::Material>(header);
-				target::particle_system::mark_dumped_material(material->name);
-				if (material->techniqueSet && material->techniqueSet->name
-					&& std::string_view(material->techniqueSet->name).starts_with("wc_sky") && material->constantCount == 1)
 				{
-					g_sky_intensity = material->constantTable[0].literal[0];
-					target::particle_system::set_sky_intensity(g_sky_intensity);
-					if (material->textureCount >= 1 && material->textureTable && material->textureTable[0].u.image
-						&& material->textureTable[0].u.image->name)
+					static std::mutex mat_state_mutex;
+					std::lock_guard lock(mat_state_mutex);
+					target::particle_system::mark_dumped_material(material->name);
+					if (material->techniqueSet && material->techniqueSet->name
+						&& std::string_view(material->techniqueSet->name).starts_with("wc_sky") && material->constantCount == 1)
 					{
-						g_sky_image_name = material->textureTable[0].u.image->name;
-					}
-					ZONETOOL_INFO("sky material \"%s\" constant \"%.12s\" = %g", material->name, material->constantTable[0].name, g_sky_intensity);
-					for (const auto& [map, entry] : g_vision_cache)
-					{
-						flush_h1_vision(entry);
+						g_sky_intensity = material->constantTable[0].literal[0];
+						target::particle_system::set_sky_intensity(g_sky_intensity);
+						if (material->textureCount >= 1 && material->textureTable && material->textureTable[0].u.image
+							&& material->textureTable[0].u.image->name)
+						{
+							g_sky_image_name = material->textureTable[0].u.image->name;
+						}
+						ZONETOOL_INFO("sky material \"%s\" constant \"%.12s\" = %g", material->name, material->constantTable[0].name, g_sky_intensity);
+						for (const auto& [map, entry] : g_vision_cache)
+						{
+							flush_h1_vision(entry);
+						}
 					}
 				}
 				target::material::dump(material);
@@ -1048,14 +1063,22 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 			case source::ASSET_TYPE_XMODEL:
 			{
 				const auto mdl = header_as<source::XModel>(header);
-				target::particle_system::mark_dumped_model(mdl->name);
+				{
+					static std::mutex mdl_state_mutex;
+					std::lock_guard lock(mdl_state_mutex);
+					target::particle_system::mark_dumped_model(mdl->name);
+				}
 				target::xmodel::dump(mdl);
 				break;
 			}
 			case source::ASSET_TYPE_XMODEL_SURFS:
 			{
 				const auto surfs = header_as<source::XModelSurfs>(header);
-				target::particle_system::mark_dumped_surfs(surfs->name);
+				{
+					static std::mutex surf_state_mutex;
+					std::lock_guard lock(surf_state_mutex);
+					target::particle_system::mark_dumped_surfs(surfs->name);
+				}
 				target::xsurface::dump(surfs);
 				break;
 			}
@@ -1267,28 +1290,42 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 		{
 			namespace source = zonetool::h1;
 			namespace target = zonetool::h1::converter::iw7;
+			zonetool::timing::accumulator finish_acc;
 
 			if (g_sky_intensity > 10.0f && !g_sky_image_name.empty())
 			{
 				if (auto* sky_img = source::db_find_x_asset_header_safe(source::ASSET_TYPE_IMAGE, g_sky_image_name.c_str()).image)
 				{
+					const zonetool::timing::scoped_bucket b(finish_acc, "dump_scaled_bc6h_cube");
 					target::gfximage::dump_scaled_bc6h_cube(sky_img, g_sky_intensity / 10.0f);
 				}
 			}
 
 			if (!g_level_world.empty())
 			{
+				const zonetool::timing::scoped_bucket b(finish_acc, "dump_level");
 				const auto world = g_level_world;
 				dump_level(world.c_str());
 			}
 
 			target::particle_system::set_sky_intensity(g_sky_intensity);
-			target::particle_system::finish();
-			const auto stock_techsets = target::techset::dump_stock_techsets(g_iw7_folder);
+			{
+				const zonetool::timing::scoped_bucket b(finish_acc, "particle_system::finish");
+				target::particle_system::finish();
+			}
+			target::techset::stock_techsets stock_techsets;
+			{
+				const zonetool::timing::scoped_bucket b(finish_acc, "dump_stock_techsets");
+				stock_techsets = target::techset::dump_stock_techsets(g_iw7_folder);
+			}
 			if (!g_level_world.empty())
 			{
+				const zonetool::timing::scoped_bucket b(finish_acc, "write_build_csv");
 				write_build_csv(map_name, stock_techsets);
 			}
+			finish_acc.print_summary("h1_iw7 converter finish");
+			target::gfximage::print_and_reset_stats();
+			image_compress::print_and_reset_stats();
 			target::xmodel::clear_dynamic_physics();
 			target::clip_map::clear_scriptable_anims();
 			g_vision_cache.clear();

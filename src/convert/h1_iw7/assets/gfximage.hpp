@@ -21,6 +21,7 @@ namespace zonetool::h1
 			std::string dump_packed_reveal(GfxImage* color, GfxImage* reveal, float sharpness);
 			std::string dump_detail_color(GfxImage* color, GfxImage* detail, bool mask_alpha);
 			std::optional<packed_images> dump_packed(GfxImage* color, GfxImage* normal, GfxImage* specular, GfxImage* occlusion = nullptr);
+			void print_and_reset_stats();
 		}
 	}
 }

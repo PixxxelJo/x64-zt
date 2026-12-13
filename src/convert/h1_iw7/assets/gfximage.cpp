@@ -1,4 +1,9 @@
 #include <std_include.hpp>
+#include <parallel.hpp>
+#include <timing.hpp>
+#include <Windows.h>
+#include <condition_variable>
+#include <immintrin.h>
 
 #include "../include.hpp"
 #include "gfximage.hpp"
@@ -24,6 +29,165 @@ namespace zonetool::h1
 		{
 			namespace
 			{
+				timing::accumulator g_img_acc;
+				std::mutex g_written_mutex;
+				std::condition_variable g_in_flight_cv;
+				std::unordered_set<std::string> g_written_outputs;
+				std::unordered_set<std::string> g_in_flight;
+				std::mutex g_pak_mutex;
+				std::unordered_map<std::string, HANDLE> g_pak_handles;
+
+				void clear_pak_handles()
+				{
+					std::lock_guard lock(g_pak_mutex);
+					for (auto& [path, handle] : g_pak_handles)
+					{
+						if (handle != INVALID_HANDLE_VALUE && handle != nullptr)
+						{
+							CloseHandle(handle);
+						}
+					}
+					g_pak_handles.clear();
+				}
+
+				HANDLE get_pak_handle(const std::string& full_path)
+				{
+					std::lock_guard lock(g_pak_mutex);
+					const auto it = g_pak_handles.find(full_path);
+					if (it != g_pak_handles.end())
+					{
+						return it->second;
+					}
+
+					const HANDLE handle = CreateFileA(full_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+						OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+					if (handle == INVALID_HANDLE_VALUE)
+					{
+						return INVALID_HANDLE_VALUE;
+					}
+
+					g_pak_handles.emplace(full_path, handle);
+					return handle;
+				}
+
+				bool is_output_ready(const std::string& rel_path)
+				{
+					{
+						std::lock_guard lock(g_written_mutex);
+						if (g_written_outputs.contains(rel_path))
+						{
+							return true;
+						}
+					}
+
+					if (!utils::flags::has_flag("no_cache") && utils::io::file_exists(filesystem::get_dump_path() + rel_path))
+					{
+						std::lock_guard lock(g_written_mutex);
+						g_written_outputs.insert(rel_path);
+						return true;
+					}
+
+					return false;
+				}
+
+				void mark_output_written(const std::string& rel_path)
+				{
+					std::lock_guard lock(g_written_mutex);
+					g_written_outputs.insert(rel_path);
+				}
+
+				class output_claim
+				{
+				public:
+					explicit output_claim(std::string rel_path)
+						: rel_path_(std::move(rel_path))
+					{
+						std::unique_lock lock(g_written_mutex);
+						for (;;)
+						{
+							if (g_written_outputs.contains(this->rel_path_))
+							{
+								return;
+							}
+							if (g_in_flight.contains(this->rel_path_))
+							{
+								g_in_flight_cv.wait(lock);
+								continue;
+							}
+							if (!utils::flags::has_flag("no_cache") && utils::io::file_exists(filesystem::get_dump_path() + this->rel_path_))
+							{
+								g_written_outputs.insert(this->rel_path_);
+								return;
+							}
+							g_in_flight.insert(this->rel_path_);
+							this->owned_ = true;
+							return;
+						}
+					}
+
+					~output_claim()
+					{
+						if (this->owned_)
+						{
+							{
+								std::lock_guard lock(g_written_mutex);
+								g_in_flight.erase(this->rel_path_);
+								if (this->committed_)
+								{
+									g_written_outputs.insert(this->rel_path_);
+								}
+							}
+							g_in_flight_cv.notify_all();
+						}
+					}
+
+					output_claim(const output_claim&) = delete;
+					output_claim& operator=(const output_claim&) = delete;
+
+					bool acquired() const { return this->owned_; }
+					void commit() { this->committed_ = true; }
+
+				private:
+					std::string rel_path_;
+					bool owned_ = false;
+					bool committed_ = false;
+				};
+
+				std::size_t get_max_image_size()
+				{
+					static const auto max_size = std::stoull(utils::flags::get_flag("max_image_size").value_or("0"));
+					return max_size;
+				}
+
+				unsigned int max_allowed_stream(const GfxImage* image)
+				{
+					const auto max_size = get_max_image_size();
+					unsigned int max_stream = 3;
+					if (!max_size || !image->streamed)
+					{
+						return max_stream;
+					}
+
+					for (unsigned int i = 3; i > 0; i--)
+					{
+						const auto& stream = image->streams[i];
+						if (!stream.levelCountAndSize.levelCount)
+						{
+							max_stream = i - 1;
+							continue;
+						}
+
+						if (std::max<std::size_t>(stream.width, stream.height) <= max_size || !image->streams[i - 1].levelCountAndSize.levelCount)
+						{
+							break;
+						}
+
+						max_stream = i - 1;
+					}
+
+					return max_stream;
+				}
+
 				std::string clean_name(const std::string& name)
 				{
 					auto new_name = name;
@@ -43,7 +207,7 @@ namespace zonetool::h1
 
 				void limit_streams(zonetool::iw7::GfxImage* image)
 				{
-					static const auto max_size = std::stoull(utils::flags::get_flag("max_image_size").value_or("0"));
+					static const auto max_size = get_max_image_size();
 					if (!max_size || !image->streamed)
 					{
 						return;
@@ -164,13 +328,19 @@ namespace zonetool::h1
 
 			void encode_bc3_alpha_u8(const std::uint8_t vals[16], std::uint8_t* dst)
 			{
-				std::uint8_t a0 = 0;
-				std::uint8_t a1 = 255;
-				for (int t = 0; t < 16; t++)
-				{
-					a0 = std::max(a0, vals[t]);
-					a1 = std::min(a1, vals[t]);
-				}
+				const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vals));
+				__m128i mx = _mm_max_epu8(v, _mm_srli_si128(v, 8));
+				mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 4));
+				mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 2));
+				mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 1));
+				const std::uint8_t a0 = static_cast<std::uint8_t>(_mm_cvtsi128_si32(mx));
+
+				__m128i mn = _mm_min_epu8(v, _mm_srli_si128(v, 8));
+				mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 4));
+				mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 2));
+				mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 1));
+				const std::uint8_t a1 = static_cast<std::uint8_t>(_mm_cvtsi128_si32(mn));
+
 				dst[0] = a0;
 				dst[1] = a1;
 				if (a0 == a1)
@@ -179,45 +349,49 @@ namespace zonetool::h1
 					return;
 				}
 
-				int palette[8]{};
-				palette[0] = a0;
-				palette[1] = a1;
-				for (int i = 1; i <= 6; i++)
-				{
-					palette[1 + i] = ((7 - i) * a0 + i * a1 + 3) / 7;
-				}
+				const std::uint32_t diff = static_cast<std::uint32_t>(a0 - a1);
+				const std::uint32_t scale = ((7u << 16) + (diff >> 1)) / diff;
+				const __m256i va1 = _mm256_set1_epi32(static_cast<int>(a1));
+				const __m256i vscale = _mm256_set1_epi32(static_cast<int>(scale));
+				const __m256i vhalf = _mm256_set1_epi32(32768);
+				const __m256i v7 = _mm256_set1_epi32(7);
+				const __m256i v0 = _mm256_setzero_si256();
 
+				const __m256i lo = _mm256_cvtepu8_epi32(v);
+				const __m256i hi = _mm256_cvtepu8_epi32(_mm_srli_si128(v, 8));
+				const __m256i qlo = _mm256_min_epi32(v7, _mm256_max_epi32(v0,
+					_mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(lo, va1), vscale), vhalf), 16)));
+				const __m256i qhi = _mm256_min_epi32(v7, _mm256_max_epi32(v0,
+					_mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(hi, va1), vscale), vhalf), 16)));
+
+				alignas(32) std::uint32_t q_arr[16];
+				_mm256_store_si256(reinterpret_cast<__m256i*>(q_arr), qlo);
+				_mm256_store_si256(reinterpret_cast<__m256i*>(q_arr + 8), qhi);
+
+				static constexpr std::uint8_t step_to_bc3[8] = { 1, 7, 6, 5, 4, 3, 2, 0 };
 				std::uint64_t bits = 0;
 				for (int t = 0; t < 16; t++)
 				{
-					int best_idx = 0;
-					int best_err = 0x7FFFFFFF;
-					for (int k = 0; k < 8; k++)
-					{
-						const int err = std::abs(static_cast<int>(vals[t]) - palette[k]);
-						if (err < best_err)
-						{
-							best_err = err;
-							best_idx = k;
-						}
-					}
-					bits |= static_cast<std::uint64_t>(best_idx) << (3 * t);
+					bits |= static_cast<std::uint64_t>(step_to_bc3[q_arr[t]]) << (3 * t);
 				}
-				for (int i = 0; i < 6; i++)
-				{
-					dst[2 + i] = static_cast<std::uint8_t>((bits >> (8 * i)) & 0xFF);
-				}
+				std::memcpy(dst + 2, &bits, 6);
 			}
 
 			void encode_bc3_green_u8(const std::uint8_t vals[16], std::uint8_t* dst)
 			{
-				std::uint8_t max_g = 0;
-				std::uint8_t min_g = 255;
-				for (int t = 0; t < 16; t++)
-				{
-					max_g = std::max(max_g, vals[t]);
-					min_g = std::min(min_g, vals[t]);
-				}
+				const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vals));
+				__m128i mx = _mm_max_epu8(v, _mm_srli_si128(v, 8));
+				mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 4));
+				mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 2));
+				mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 1));
+				const std::uint8_t max_g = static_cast<std::uint8_t>(_mm_cvtsi128_si32(mx));
+
+				__m128i mn = _mm_min_epu8(v, _mm_srli_si128(v, 8));
+				mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 4));
+				mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 2));
+				mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 1));
+				const std::uint8_t min_g = static_cast<std::uint8_t>(_mm_cvtsi128_si32(mn));
+
 				const std::uint16_t g0 = max_g >> 2;
 				const std::uint16_t g1 = min_g >> 2;
 				const std::uint16_t c0 = static_cast<std::uint16_t>(g0 << 5);
@@ -235,23 +409,31 @@ namespace zonetool::h1
 
 				const int v0 = (g0 << 2) | (g0 >> 4);
 				const int v1 = (g1 << 2) | (g1 >> 4);
-				const int palette[4] = { v0, v1, (2 * v0 + v1 + 1) / 3, (v0 + 2 * v1 + 1) / 3 };
+				const std::uint32_t diff = static_cast<std::uint32_t>(v0 - v1);
+				const std::uint32_t scale = ((3u << 16) + (diff >> 1)) / diff;
 
+				const __m256i vv1 = _mm256_set1_epi32(v1);
+				const __m256i vscale = _mm256_set1_epi32(static_cast<int>(scale));
+				const __m256i vhalf = _mm256_set1_epi32(32768);
+				const __m256i v3 = _mm256_set1_epi32(3);
+				const __m256i vzero = _mm256_setzero_si256();
+
+				const __m256i lo = _mm256_cvtepu8_epi32(v);
+				const __m256i hi = _mm256_cvtepu8_epi32(_mm_srli_si128(v, 8));
+				const __m256i qlo = _mm256_min_epi32(v3, _mm256_max_epi32(vzero,
+					_mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(lo, vv1), vscale), vhalf), 16)));
+				const __m256i qhi = _mm256_min_epi32(v3, _mm256_max_epi32(vzero,
+					_mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(hi, vv1), vscale), vhalf), 16)));
+
+				alignas(32) std::uint32_t q_arr[16];
+				_mm256_store_si256(reinterpret_cast<__m256i*>(q_arr), qlo);
+				_mm256_store_si256(reinterpret_cast<__m256i*>(q_arr + 8), qhi);
+
+				static constexpr std::uint8_t step_to_bc1[4] = { 1, 3, 2, 0 };
 				std::uint32_t idx_bits = 0;
 				for (int t = 0; t < 16; t++)
 				{
-					int best_idx = 0;
-					int best_err = 0x7FFFFFFF;
-					for (int k = 0; k < 4; k++)
-					{
-						const int err = std::abs(static_cast<int>(vals[t]) - palette[k]);
-						if (err < best_err)
-						{
-							best_err = err;
-							best_idx = k;
-						}
-					}
-					idx_bits |= static_cast<std::uint32_t>(best_idx) << (2 * t);
+					idx_bits |= static_cast<std::uint32_t>(step_to_bc1[q_arr[t]]) << (2 * t);
 				}
 				std::memcpy(dst + 4, &idx_bits, 4);
 			}
@@ -259,76 +441,112 @@ namespace zonetool::h1
 			void transcode_bc5_snorm_to_iw7_bc3_normal(std::uint8_t* data, const std::size_t byte_size)
 			{
 				const auto blocks = byte_size / 16;
-				for (std::size_t b = 0; b < blocks; b++)
+				const __m256 vone = _mm256_set1_ps(1.0f);
+				const __m256 vzero = _mm256_setzero_ps();
+				const __m256 veps = _mm256_set1_ps(1e-6f);
+				const __m256 vhalf_scale = _mm256_set1_ps(127.5f);
+				const __m256 voffset = _mm256_set1_ps(128.0f);
+				const __m256 v255 = _mm256_set1_ps(255.0f);
+				const __m256 vsignmask = _mm256_set1_ps(-0.0f);
+
+				zonetool::parallel::for_each(blocks, 512, [&](const std::size_t begin, const std::size_t end)
 				{
-					auto* blk = data + b * 16;
-					float xs[16]{};
-					float ys[16]{};
-					decode_bc5_snorm_channel(blk, xs);
-					decode_bc5_snorm_channel(blk + 8, ys);
-
-					std::uint8_t g_u8[16]{};
-					std::uint8_t a_u8[16]{};
-					for (int t = 0; t < 16; t++)
+					for (std::size_t b = begin; b < end; b++)
 					{
-						const float nx = xs[t];
-						const float ny = ys[t];
-						const float nz = std::sqrt(std::max(0.0f, 1.0f - nx * nx - ny * ny));
-						const float inv_l1 = 1.0f / std::max(std::fabs(nx) + std::fabs(ny) + nz, 1e-6f);
-						g_u8[t] = static_cast<std::uint8_t>(std::clamp(((nx + ny) * inv_l1 * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
-						a_u8[t] = static_cast<std::uint8_t>(std::clamp(((nx - ny) * inv_l1 * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
-					}
+						auto* blk = data + b * 16;
+						alignas(32) float xs[16];
+						alignas(32) float ys[16];
+						decode_bc5_snorm_channel(blk, xs);
+						decode_bc5_snorm_channel(blk + 8, ys);
 
-					encode_bc3_alpha_u8(a_u8, blk);
-					encode_bc3_green_u8(g_u8, blk + 8);
-				}
+						alignas(32) std::int32_t g_i32[16];
+						alignas(32) std::int32_t a_i32[16];
+						for (int k = 0; k < 2; k++)
+						{
+							const __m256 nx = _mm256_load_ps(xs + k * 8);
+							const __m256 ny = _mm256_load_ps(ys + k * 8);
+							const __m256 nz2 = _mm256_max_ps(vzero, _mm256_sub_ps(vone, _mm256_add_ps(_mm256_mul_ps(nx, nx), _mm256_mul_ps(ny, ny))));
+							const __m256 nz = _mm256_sqrt_ps(nz2);
+							const __m256 l1 = _mm256_max_ps(veps, _mm256_add_ps(nz, _mm256_add_ps(_mm256_andnot_ps(vsignmask, nx), _mm256_andnot_ps(vsignmask, ny))));
+							const __m256 inv_l1 = _mm256_div_ps(vone, l1);
+							const __m256 g = _mm256_min_ps(v255, _mm256_max_ps(vzero, _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(_mm256_add_ps(nx, ny), inv_l1), vhalf_scale), voffset)));
+							const __m256 a = _mm256_min_ps(v255, _mm256_max_ps(vzero, _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(_mm256_sub_ps(nx, ny), inv_l1), vhalf_scale), voffset)));
+							_mm256_store_si256(reinterpret_cast<__m256i*>(g_i32 + k * 8), _mm256_cvttps_epi32(g));
+							_mm256_store_si256(reinterpret_cast<__m256i*>(a_i32 + k * 8), _mm256_cvttps_epi32(a));
+						}
+
+						std::uint8_t g_u8[16];
+						std::uint8_t a_u8[16];
+						for (int t = 0; t < 16; t++)
+						{
+							g_u8[t] = static_cast<std::uint8_t>(g_i32[t]);
+							a_u8[t] = static_cast<std::uint8_t>(a_i32[t]);
+						}
+
+						encode_bc3_alpha_u8(a_u8, blk);
+						encode_bc3_green_u8(g_u8, blk + 8);
+					}
+				});
 			}
 
 			void transcode_h1_bc3_spec_to_iw7_bc3_spec(std::uint8_t* data, const std::size_t byte_size)
 			{
-				const auto blocks = byte_size / 16;
-				for (std::size_t b = 0; b < blocks; b++)
+				static const auto spec_lut = []
 				{
-					auto* blk = data + b * 16;
-					const int a0 = blk[0];
-					const int a1 = blk[1];
-					int palette[8]{};
-					palette[0] = a0;
-					palette[1] = a1;
-					if (a0 > a1)
+					std::array<std::uint8_t, 256> lut{};
+					for (int i = 0; i < 256; i++)
 					{
-						for (int k = 1; k <= 6; k++)
-						{
-							palette[1 + k] = ((7 - k) * a0 + k * a1) / 7;
-						}
-					}
-					else
-					{
-						for (int k = 1; k <= 4; k++)
-						{
-							palette[1 + k] = ((5 - k) * a0 + k * a1) / 5;
-						}
-						palette[6] = 0;
-						palette[7] = 255;
-					}
-
-					std::uint64_t bits = 0;
-					for (int i = 0; i < 6; i++)
-					{
-						bits |= static_cast<std::uint64_t>(blk[2 + i]) << (8 * i);
-					}
-
-					std::uint8_t out_a[16]{};
-					for (int t = 0; t < 16; t++)
-					{
-						const float g = static_cast<float>(palette[(bits >> (3 * t)) & 7]) / 255.0f;
-						const float inv = 1.0f - g * 0.8f; // H1 exp(16 g), IW7 exp(20 g)
+						const float g = static_cast<float>(i) / 255.0f;
+						const float inv = 1.0f - g * 0.8f;
 						const float a_iw7 = 1.0f - inv * inv;
-						out_a[t] = static_cast<std::uint8_t>(std::clamp(a_iw7 * 255.0f + 0.5f, 0.0f, 255.0f));
+						lut[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(std::clamp(a_iw7 * 255.0f + 0.5f, 0.0f, 255.0f));
 					}
+					return lut;
+				}();
 
-					encode_bc3_alpha_u8(out_a, blk);
-				}
+				const auto blocks = byte_size / 16;
+				zonetool::parallel::for_each(blocks, 512, [&](const std::size_t begin, const std::size_t end)
+				{
+					for (std::size_t b = begin; b < end; b++)
+					{
+						auto* blk = data + b * 16;
+						const int a0 = blk[0];
+						const int a1 = blk[1];
+						int palette[8]{};
+						palette[0] = a0;
+						palette[1] = a1;
+						if (a0 > a1)
+						{
+							for (int k = 1; k <= 6; k++)
+							{
+								palette[1 + k] = ((7 - k) * a0 + k * a1) / 7;
+							}
+						}
+						else
+						{
+							for (int k = 1; k <= 4; k++)
+							{
+								palette[1 + k] = ((5 - k) * a0 + k * a1) / 5;
+							}
+							palette[6] = 0;
+							palette[7] = 255;
+						}
+
+						std::uint64_t bits = 0;
+						for (int i = 0; i < 6; i++)
+						{
+							bits |= static_cast<std::uint64_t>(blk[2 + i]) << (8 * i);
+						}
+
+						std::uint8_t out_a[16]{};
+						for (int t = 0; t < 16; t++)
+						{
+							out_a[t] = spec_lut[static_cast<std::size_t>(palette[(bits >> (3 * t)) & 7])];
+						}
+
+						encode_bc3_alpha_u8(out_a, blk);
+					}
+				});
 			}
 
 			zonetool::iw7::GfxImage* convert(GfxImage* asset, utils::memory::allocator& allocator)
@@ -416,35 +634,76 @@ namespace zonetool::h1
 				const auto filename = stream_file.fileIndex == XStreamFile::zone_pak_file_index
 					? filesystem::get_fastfile() + ".pak"
 					: std::format("imagefile{}.pak", stream_file.fileIndex);
-				std::ifstream imagefile(filesystem::get_zone_path(filename) + filename, std::ios::binary);
-				if (!imagefile.is_open())
+				const auto full_path = filesystem::get_zone_path(filename) + filename;
+				const HANDLE handle = get_pak_handle(full_path);
+				if (handle == INVALID_HANDLE_VALUE)
 				{
 					return {};
 				}
 
-				std::string buffer(stream_file.offsetEnd - stream_file.offset, '\0');
-				imagefile.seekg(stream_file.offset);
-				imagefile.read(buffer.data(), buffer.size());
+				const auto total_size = stream_file.offsetEnd - stream_file.offset;
+				std::string buffer(total_size, '\0');
+				std::size_t bytes_read_total = 0;
+				while (bytes_read_total < total_size)
+				{
+					const auto offset = static_cast<std::uint64_t>(stream_file.offset) + bytes_read_total;
+					OVERLAPPED ov{};
+					ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
+					ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+					DWORD chunk = 0;
+					const auto to_read = static_cast<DWORD>(std::min<std::size_t>(total_size - bytes_read_total, 0x7FFFFFFFull));
+					if (!ReadFile(handle, buffer.data() + bytes_read_total, to_read, &chunk, &ov) || chunk == 0)
+					{
+						return {};
+					}
+					bytes_read_total += chunk;
+				}
 				return compression::lz4::decompress_lz4_block(buffer);
+			}
+
+			void print_and_reset_stats()
+			{
+				g_img_acc.print_summary("h1_iw7 gfximage breakdown");
+				g_img_acc.reset();
+				{
+					std::lock_guard lock(g_written_mutex);
+					g_written_outputs.clear();
+					g_in_flight.clear();
+				}
+				clear_pak_handles();
 			}
 
 			void dump_streamed_image(GfxImage* image)
 			{
+				const timing::scoped_bucket total_b(g_img_acc, "streamed:total");
 				const auto name = clean_name(image->name);
+				const auto path = "streamed_images\\"s + name + ".iw7Image"s;
+				output_claim claim(path);
+				if (!claim.acquired())
+				{
+					g_img_acc.add_count("streamed:cache_hit");
+					return;
+				}
+
+				const auto max_stream = max_allowed_stream(image);
 
 				try
 				{
-					for (auto i = 0u; i < 4; i++)
+					for (auto i = 0u; i <= max_stream; i++)
 					{
-						std::string parent_path = filesystem::get_dump_path() + "streamed_images\\";
-						std::string raw_path = utils::string::va("%s%s_stream%i.pixels", parent_path.data(), name.data(), i);
-						if (!utils::flags::has_flag("no_cache") && utils::io::file_exists(raw_path))
+						const auto stream_rel = std::format("streamed_images\\{}_stream{}.pixels", name, i);
+						if (is_output_ready(stream_rel))
 						{
-							// already dumped this stream, skip it to speedup the process
+							g_img_acc.add_count("streamed:cache_hit");
 							continue;
 						}
 
-						auto pixels = read_stream_pixels(image, i);
+						g_img_acc.add_count("streamed:cache_miss");
+						std::optional<std::string> pixels;
+						{
+							const timing::scoped_bucket b(g_img_acc, "streamed:read_pixels");
+							pixels = read_stream_pixels(image, i);
+						}
 						if (!pixels)
 						{
 							continue;
@@ -454,13 +713,19 @@ namespace zonetool::h1
 						const auto converted_semantic = convert((IMG_TS)image->semantic);
 						if (image->imageFormat == DXGI_FORMAT_BC5_SNORM && converted_semantic == zonetool::iw7::TS_NORMAL_MAP)
 						{
+							const timing::scoped_bucket b(g_img_acc, "streamed:transcode_bc5_nml");
 							transcode_bc5_snorm_to_iw7_bc3_normal(reinterpret_cast<std::uint8_t*>(pixel_data.data()), pixel_data.size());
 						}
 						else if (image->imageFormat == DXGI_FORMAT_BC3_UNORM && converted_semantic == zonetool::iw7::TS_SPECULAR_MAP)
 						{
+							const timing::scoped_bucket b(g_img_acc, "streamed:transcode_bc3_spec");
 							transcode_h1_bc3_spec_to_iw7_bc3_spec(reinterpret_cast<std::uint8_t*>(pixel_data.data()), pixel_data.size());
 						}
-						utils::io::write_file(raw_path, pixel_data, false);
+						{
+							const timing::scoped_bucket b(g_img_acc, "streamed:write_pixels");
+							utils::io::write_file(filesystem::get_dump_path() + stream_rel, pixel_data, false);
+							mark_output_written(stream_rel);
+						}
 
 					}
 				}
@@ -473,7 +738,6 @@ namespace zonetool::h1
 				auto* new_asset = convert(image, allocator);
 				limit_streams(new_asset);
 
-				const auto path = "streamed_images\\"s + name + ".iw7Image"s;
 				assetmanager::dumper write;
 				if (!write.open(path))
 				{
@@ -483,6 +747,7 @@ namespace zonetool::h1
 				write.dump_single(new_asset);
 				write.dump_string(new_asset->name);
 				write.close();
+				claim.commit();
 			}
 
 			void dump(GfxImage* asset)
@@ -493,10 +758,16 @@ namespace zonetool::h1
 					return;
 				}
 
+				const timing::scoped_bucket total_b(g_img_acc, "resident:total");
+				auto path = "images\\"s + clean_name(asset->name) + ".iw7Image"s;
+				if (is_output_ready(path))
+				{
+					return;
+				}
+
 				utils::memory::allocator allocator;
 				auto* new_asset = convert(asset, allocator);
 
-				auto path = "images\\"s + clean_name(new_asset->name) + ".iw7Image"s;
 				assetmanager::dumper write;
 				if (!write.open(path))
 				{
@@ -512,6 +783,7 @@ namespace zonetool::h1
 				}
 
 				write.close();
+				mark_output_written(path);
 			}
 
 			namespace
@@ -521,9 +793,127 @@ namespace zonetool::h1
 					return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
 				}
 
+				float srgb_to_linear_fast(const float value)
+				{
+					static const auto lut = []
+					{
+						std::array<float, 1024> table{};
+						for (auto i = 0u; i < table.size(); i++)
+						{
+							const float x = static_cast<float>(i) / 1023.0f;
+							table[i] = x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
+						}
+						return table;
+					}();
+					const auto idx = static_cast<std::size_t>(std::clamp(value, 0.0f, 1.0f) * 1023.0f + 0.5f);
+					return lut[idx];
+				}
+
 				float linear_to_srgb(const float value)
 				{
 					return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
+				}
+
+				bool generate_mipmaps_rgba8(const DirectX::Image& base, const bool srgb, DirectX::ScratchImage& out_mips)
+				{
+					if (base.format != DXGI_FORMAT_R8G8B8A8_UNORM)
+					{
+						return false;
+					}
+
+					static const auto srgb_lut = []
+					{
+						std::array<float, 256> t{};
+						for (auto i = 0u; i < 256; i++)
+						{
+							t[i] = srgb_to_linear(static_cast<float>(i) / 255.0f);
+						}
+						return t;
+					}();
+
+					static const auto lin_to_srgb_lut = []
+					{
+						std::array<std::uint8_t, 4096> t{};
+						for (auto i = 0u; i < 4096; i++)
+						{
+							const float v = linear_to_srgb(static_cast<float>(i) / 4095.0f);
+							t[i] = static_cast<std::uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
+						}
+						return t;
+					}();
+
+					if (FAILED(out_mips.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, base.width, base.height, 1, 0)))
+					{
+						return false;
+					}
+
+					const auto* dst0 = out_mips.GetImage(0, 0, 0);
+					for (std::size_t y = 0; y < base.height; y++)
+					{
+						std::memcpy(dst0->pixels + y * dst0->rowPitch, base.pixels + y * base.rowPitch, base.width * 4);
+					}
+
+					const auto mip_count = out_mips.GetMetadata().mipLevels;
+					for (std::size_t level = 1; level < mip_count; level++)
+					{
+						const auto* src = out_mips.GetImage(level - 1, 0, 0);
+						const auto* dst = out_mips.GetImage(level, 0, 0);
+						const auto sw = src->width;
+						const auto sh = src->height;
+						const auto dw = dst->width;
+						const auto dh = dst->height;
+
+						const auto downsample_rows = [&](const std::size_t y_begin, const std::size_t y_end)
+						{
+							for (std::size_t y = y_begin; y < y_end; y++)
+							{
+								const auto sy0 = std::min(y * 2, sh - 1);
+								const auto sy1 = std::min(y * 2 + 1, sh - 1);
+								const auto* row0 = src->pixels + sy0 * src->rowPitch;
+								const auto* row1 = src->pixels + sy1 * src->rowPitch;
+								auto* out = dst->pixels + y * dst->rowPitch;
+
+								for (std::size_t x = 0; x < dw; x++)
+								{
+									const auto sx0 = std::min(x * 2, sw - 1) * 4;
+									const auto sx1 = std::min(x * 2 + 1, sw - 1) * 4;
+									const auto* p00 = row0 + sx0;
+									const auto* p10 = row0 + sx1;
+									const auto* p01 = row1 + sx0;
+									const auto* p11 = row1 + sx1;
+
+									if (srgb)
+									{
+										for (int c = 0; c < 3; c++)
+										{
+											const float avg = (srgb_lut[p00[c]] + srgb_lut[p10[c]] + srgb_lut[p01[c]] + srgb_lut[p11[c]]) * 0.25f;
+											const auto idx = static_cast<std::size_t>(std::clamp(avg, 0.0f, 1.0f) * 4095.0f + 0.5f);
+											out[x * 4 + c] = lin_to_srgb_lut[idx];
+										}
+										out[x * 4 + 3] = static_cast<std::uint8_t>((p00[3] + p10[3] + p01[3] + p11[3] + 2) >> 2);
+									}
+									else
+									{
+										for (int c = 0; c < 4; c++)
+										{
+											out[x * 4 + c] = static_cast<std::uint8_t>((p00[c] + p10[c] + p01[c] + p11[c] + 2) >> 2);
+										}
+									}
+								}
+							}
+						};
+
+						if (dw * dh >= 16384)
+						{
+							zonetool::parallel::for_each(dh, 16, downsample_rows);
+						}
+						else
+						{
+							downsample_rows(0, dh);
+						}
+					}
+
+					return true;
 				}
 
 				std::array<std::uint8_t, 256> get_reveal_table(const float sharpness, const bool srgb)
@@ -710,7 +1100,8 @@ namespace zonetool::h1
 					std::size_t height = image->height;
 					if (image->streamed)
 					{
-						for (auto i = 4u; i-- > 0;)
+						const auto max_stream = max_allowed_stream(image);
+						for (auto i = max_stream + 1; i-- > 0;)
 						{
 							if (image->streams[i].levelCountAndSize.levelCount)
 							{
@@ -742,6 +1133,51 @@ namespace zonetool::h1
 
 					DirectX::ScratchImage decoded;
 					const auto& top = *source.GetImage(0, 0, 0);
+					if (DirectX::IsCompressed(format) && top.height >= 128 && (top.height % 4) == 0)
+					{
+						if (FAILED(decoded.Initialize2D(DXGI_FORMAT_R32G32B32A32_FLOAT, top.width, top.height, 1, 1)))
+						{
+							return {};
+						}
+
+						const auto& dst_img = *decoded.GetImage(0, 0, 0);
+						const std::size_t strip_rows = 64;
+						const std::size_t num_strips = (top.height + strip_rows - 1) / strip_rows;
+						std::atomic_bool failed{false};
+						zonetool::parallel::for_each(num_strips, 1, [&](const std::size_t begin, const std::size_t end)
+						{
+							for (auto s = begin; s < end; s++)
+							{
+								const auto row = s * strip_rows;
+								auto part = top;
+								part.height = std::min(strip_rows, top.height - row);
+								part.pixels = top.pixels + (row / 4) * top.rowPitch;
+								part.slicePitch = ((part.height + 3) / 4) * top.rowPitch;
+
+								DirectX::ScratchImage part_decoded;
+								if (FAILED(DirectX::Decompress(part, DXGI_FORMAT_R32G32B32A32_FLOAT, part_decoded)))
+								{
+									failed = true;
+									continue;
+								}
+
+								const auto* src_part = part_decoded.GetImage(0, 0, 0);
+								for (std::size_t r = 0; r < part.height; r++)
+								{
+									std::memcpy(dst_img.pixels + (row + r) * dst_img.rowPitch,
+										src_part->pixels + r * src_part->rowPitch,
+										dst_img.width * 16);
+								}
+							}
+						});
+
+						if (failed)
+						{
+							return {};
+						}
+						return decoded;
+					}
+
 					const auto result = DirectX::IsCompressed(format)
 						? DirectX::Decompress(top, DXGI_FORMAT_R32G32B32A32_FLOAT, decoded)
 						: DirectX::Convert(top, DXGI_FORMAT_R32G32B32A32_FLOAT, DirectX::TEX_FILTER_DEFAULT, DirectX::TEX_THRESHOLD_DEFAULT, decoded);
@@ -762,7 +1198,7 @@ namespace zonetool::h1
 
 				std::uint8_t to_unorm8(const float value)
 				{
-					return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f));
+					return static_cast<std::uint8_t>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f);
 				}
 
 				template <typename T>
@@ -771,13 +1207,25 @@ namespace zonetool::h1
 					DirectX::ScratchImage result;
 					result.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, width, height, 1, 1);
 					const auto& image = *result.GetImage(0, 0, 0);
-					for (auto y = 0u; y < height; y++)
+					const auto run_rows = [&](const std::size_t y_begin, const std::size_t y_end)
 					{
-						auto* texel = image.pixels + y * image.rowPitch;
-						for (auto x = 0u; x < width; x++, texel += 4)
+						for (auto y = y_begin; y < y_end; y++)
 						{
-							fill(x, y, texel);
+							auto* texel = image.pixels + y * image.rowPitch;
+							for (auto x = 0u; x < width; x++, texel += 4)
+							{
+								fill(x, y, texel);
+							}
 						}
+					};
+
+					if (width * height >= 65536)
+					{
+						zonetool::parallel::for_each(height, 16, run_rows);
+					}
+					else
+					{
+						run_rows(0, height);
 					}
 
 					return result;
@@ -790,19 +1238,36 @@ namespace zonetool::h1
 					const auto& meta = rgba.GetMetadata();
 					const bool make_streamed = std::max(meta.width, meta.height) >= 256;
 					const auto header_path = (make_streamed ? "streamed_images\\"s : "images\\"s) + cleaned + ".iw7Image";
-					if (!utils::flags::has_flag("no_cache") && utils::io::file_exists(filesystem::get_dump_path() + header_path))
+					output_claim claim(header_path);
+					if (!claim.acquired())
 					{
+						g_img_acc.add_count("packed_write:cache_hit");
 						return true;
 					}
 
+					g_img_acc.add_count("packed_write:cache_miss");
 					DirectX::ScratchImage mips;
-					if (FAILED(DirectX::GenerateMipMaps(*rgba.GetImage(0, 0, 0), mip_filter | DirectX::TEX_FILTER_FORCE_NON_WIC, 0, mips)))
 					{
-						ZONETOOL_WARNING("Cannot generate mips of packed image \"%s\" (%zux%zu)", name.data(), meta.width, meta.height);
-						return false;
+						const timing::scoped_bucket b(g_img_acc, "packed_write:gen_mips");
+						const bool is_srgb = (mip_filter & DirectX::TEX_FILTER_SRGB) != 0;
+						if (!generate_mipmaps_rgba8(*rgba.GetImage(0, 0, 0), is_srgb, mips))
+						{
+							if (FAILED(DirectX::GenerateMipMaps(*rgba.GetImage(0, 0, 0), mip_filter | DirectX::TEX_FILTER_FORCE_NON_WIC, 0, mips)))
+							{
+								ZONETOOL_WARNING("Cannot generate mips of packed image \"%s\" (%zux%zu)", name.data(), meta.width, meta.height);
+								return false;
+							}
+						}
 					}
 
-					auto compressed = image_compress::compress(mips, format, DirectX::TEX_COMPRESS_DEFAULT);
+					std::optional<DirectX::ScratchImage> compressed;
+					{
+						const timing::scoped_bucket b(g_img_acc, "packed_write:compress");
+						const auto compress_flags = (format == DXGI_FORMAT_BC7_UNORM && !utils::flags::has_flag("bc7_slow"))
+							? DirectX::TEX_COMPRESS_BC7_QUICK
+							: DirectX::TEX_COMPRESS_DEFAULT;
+						compressed = image_compress::compress(mips, format, compress_flags);
+					}
 					if (!compressed)
 					{
 						ZONETOOL_WARNING("Cannot compress packed image \"%s\" (%zux%zu)", name.data(), meta.width, meta.height);
@@ -882,6 +1347,7 @@ namespace zonetool::h1
 						write.dump_single(image);
 						write.dump_string(image->name);
 						write.close();
+						claim.commit();
 						return true;
 					}
 
@@ -896,10 +1362,11 @@ namespace zonetool::h1
 					image->streamed = false;
 					image->pixelData = compressed->GetPixels();
 
+					const auto resident_path = "images\\"s + cleaned + ".iw7Image";
 					assetmanager::dumper write;
-					if (!write.open("images\\"s + cleaned + ".iw7Image"))
+					if (!write.open(resident_path))
 					{
-						ZONETOOL_WARNING("Cannot open \"%s\"", ("images\\"s + cleaned + ".iw7Image").data());
+						ZONETOOL_WARNING("Cannot open \"%s\"", resident_path.data());
 						return false;
 					}
 
@@ -907,12 +1374,14 @@ namespace zonetool::h1
 					write.dump_string(image->name);
 					write.dump_array(image->pixelData, image->dataLen1);
 					write.close();
+					claim.commit();
 					return true;
 				}
 			}
 
 			std::optional<packed_images> dump_packed(GfxImage* color, GfxImage* normal, GfxImage* specular, GfxImage* occlusion)
 			{
+				const timing::scoped_bucket total_b(g_img_acc, "dump_packed:total");
 				color = find_loaded_image(color);
 				normal = normal && normal->name[0] != '$' ? find_loaded_image(normal) : nullptr;
 				specular = find_loaded_image(specular);
@@ -922,105 +1391,174 @@ namespace zonetool::h1
 					return {};
 				}
 
+				packed_images result;
+				result.color_specular = std::format("{}_packed_cs", color->name);
+				result.normal_gloss = occlusion
+					? std::format("{}_{}_packed_nog_{:08x}", normal ? normal->name : "$identitynormalmap",
+						specular ? specular->name : "00000000", fnv1a_32(occlusion->name))
+					: std::format("{}_{}_packed_ng", normal ? normal->name : "$identitynormalmap",
+						specular ? specular->name : "00000000");
+				result.alpha = std::format("{}_packed_a", color->name);
+
+				const auto check_packed_ready = [](const std::string& img_name)
+				{
+					const auto cleaned = clean_name(img_name);
+					return is_output_ready("streamed_images\\"s + cleaned + ".iw7Image")
+						|| is_output_ready("images\\"s + cleaned + ".iw7Image");
+				};
+
+				const bool need_cs = !check_packed_ready(result.color_specular);
+				const bool need_ng = !check_packed_ready(result.normal_gloss);
+				const bool need_a = !check_packed_ready(result.alpha);
+
+				if (!need_cs)
+				{
+					g_img_acc.add_count("packed_write:cache_hit");
+				}
+				if (!need_ng)
+				{
+					g_img_acc.add_count("packed_write:cache_hit");
+				}
+				if (!need_a)
+				{
+					g_img_acc.add_count("packed_write:cache_hit");
+				}
+
+				if (!need_cs && !need_ng && !need_a)
+				{
+					return result;
+				}
+
 				try
 				{
-					const auto color_pixels = decode_top_level(color);
-					const auto normal_pixels = normal ? decode_top_level(normal) : std::nullopt;
-					const auto specular_pixels = specular ? decode_top_level(specular) : std::nullopt;
-					const auto occlusion_pixels = occlusion ? decode_top_level(occlusion) : std::nullopt;
-					if (!color_pixels || (normal && !normal_pixels) || (specular && !specular_pixels) || (occlusion && !occlusion_pixels))
+					const bool need_color_decode = need_cs || need_a || (need_ng && !normal);
+					const bool need_normal_decode = need_ng && normal;
+					const bool need_spec_decode = (need_cs || need_ng) && specular;
+					const bool need_occ_decode = need_ng && occlusion;
+
+					std::optional<DirectX::ScratchImage> color_pixels;
+					std::optional<DirectX::ScratchImage> normal_pixels;
+					std::optional<DirectX::ScratchImage> specular_pixels;
+					std::optional<DirectX::ScratchImage> occlusion_pixels;
+					{
+						const timing::scoped_bucket b(g_img_acc, "dump_packed:decode_top");
+						color_pixels = need_color_decode ? decode_top_level(color) : std::nullopt;
+						normal_pixels = need_normal_decode ? decode_top_level(normal) : std::nullopt;
+						specular_pixels = need_spec_decode ? decode_top_level(specular) : std::nullopt;
+						occlusion_pixels = need_occ_decode ? decode_top_level(occlusion) : std::nullopt;
+					}
+					if ((need_color_decode && !color_pixels) || (need_normal_decode && !normal_pixels)
+						|| (need_spec_decode && !specular_pixels) || (need_occ_decode && !occlusion_pixels))
 					{
 						return {};
 					}
 
-					const auto& color_image = *color_pixels->GetImage(0, 0, 0);
-					const auto width = color_image.width;
-					const auto height = color_image.height;
+					const std::size_t width = color_pixels ? color_pixels->GetImage(0, 0, 0)->width : color->width;
+					const std::size_t height = color_pixels ? color_pixels->GetImage(0, 0, 0)->height : color->height;
 					const auto signed_normal = normal && DirectX::FormatDataType(static_cast<DXGI_FORMAT>(normal->imageFormat)) == DirectX::FORMAT_TYPE_SNORM;
 
-					const auto color_specular = build_rgba(width, height, [&](const std::size_t x, const std::size_t y, std::uint8_t* out)
+					if (need_cs)
 					{
-						const auto* source = sample_nearest(color_image, x, y, width, height);
-						out[0] = to_unorm8(source[0]);
-						out[1] = to_unorm8(source[1]);
-						out[2] = to_unorm8(source[2]);
-						if (specular_pixels)
+						const auto& color_image = *color_pixels->GetImage(0, 0, 0);
+						DirectX::ScratchImage color_specular;
 						{
-							const auto* spec_src = sample_nearest(*specular_pixels->GetImage(0, 0, 0), x, y, width, height);
-							const float spec_lum = srgb_to_linear(spec_src[0]) * 0.2126f
-								+ srgb_to_linear(spec_src[1]) * 0.7152f
-								+ srgb_to_linear(spec_src[2]) * 0.0722f;
-							const float f0 = spec_lum <= 0.20f
-								? std::clamp(spec_lum, 0.01f, 0.095f)
-								: std::clamp(0.10f + (spec_lum - 0.20f) / 0.80f * 0.90f, 0.10f, 1.0f);
-							out[3] = to_unorm8(f0);
+							const timing::scoped_bucket b(g_img_acc, "dump_packed:build_cs");
+							color_specular = build_rgba(width, height, [&](const std::size_t x, const std::size_t y, std::uint8_t* out)
+							{
+								const auto* source = sample_nearest(color_image, x, y, width, height);
+								out[0] = to_unorm8(source[0]);
+								out[1] = to_unorm8(source[1]);
+								out[2] = to_unorm8(source[2]);
+								if (specular_pixels)
+								{
+									const auto* spec_src = sample_nearest(*specular_pixels->GetImage(0, 0, 0), x, y, width, height);
+									const float spec_lum = srgb_to_linear_fast(spec_src[0]) * 0.2126f
+										+ srgb_to_linear_fast(spec_src[1]) * 0.7152f
+										+ srgb_to_linear_fast(spec_src[2]) * 0.0722f;
+									const float f0 = spec_lum <= 0.20f
+										? std::clamp(spec_lum, 0.01f, 0.095f)
+										: std::clamp(0.10f + (spec_lum - 0.20f) / 0.80f * 0.90f, 0.10f, 1.0f);
+									out[3] = to_unorm8(f0);
+								}
+								else
+								{
+									out[3] = 10;
+								}
+							});
 						}
-						else
-						{
-							out[3] = 10;
-						}
-					});
-
-					const auto alpha = build_rgba(width, height, [&](const std::size_t x, const std::size_t y, std::uint8_t* out)
-					{
-						out[0] = to_unorm8(sample_nearest(color_image, x, y, width, height)[3]);
-						out[1] = out[0];
-						out[2] = out[0];
-						out[3] = 255;
-					});
-
-					const auto normal_width = normal_pixels ? normal_pixels->GetImage(0, 0, 0)->width : width;
-					const auto normal_height = normal_pixels ? normal_pixels->GetImage(0, 0, 0)->height : height;
-					const auto normal_gloss = build_rgba(normal_width, normal_height, [&](const std::size_t x, const std::size_t y, std::uint8_t* out)
-					{
-						auto normal_x = 0.0f;
-						auto normal_y = 0.0f;
-						if (normal_pixels)
-						{
-							const auto* source = sample_nearest(*normal_pixels->GetImage(0, 0, 0), x, y, normal_width, normal_height);
-							normal_x = signed_normal ? source[0] : source[0] * 2.0f - 1.0f;
-							normal_y = signed_normal ? source[1] : source[1] * 2.0f - 1.0f;
-						}
-
-						const auto normal_z = std::sqrt(std::max(0.0f, 1.0f - normal_x * normal_x - normal_y * normal_y));
-						const auto inverse_length = 1.0f / std::max(std::fabs(normal_x) + std::fabs(normal_y) + normal_z, 1e-6f);
-
-						auto gloss = 64.0f / 255.0f;
-						if (specular_pixels)
-						{
-							const auto inverse = 1.0f - sample_nearest(*specular_pixels->GetImage(0, 0, 0), x, y, normal_width, normal_height)[3] * 0.8f; // H1 exp(16 g), IW7 exp(20 g)
-							gloss = 1.0f - inverse * inverse;
-						}
-
-						out[0] = to_unorm8(gloss);
-						out[1] = to_unorm8((normal_x + normal_y) * inverse_length * 0.5f + 0.5f);
-						out[2] = occlusion_pixels ? to_unorm8(sample_nearest(*occlusion_pixels->GetImage(0, 0, 0), x, y, normal_width, normal_height)[0]) : 255;
-						out[3] = to_unorm8((normal_x - normal_y) * inverse_length * 0.5f + 0.5f);
-					});
-
-					packed_images result;
-					result.color_specular = std::format("{}_packed_cs", color->name);
-					result.normal_gloss = occlusion_pixels
-						? std::format("{}_{}_packed_nog_{:08x}", normal ? normal->name : "$identitynormalmap",
-							specular ? specular->name : "00000000", fnv1a_32(occlusion->name))
-						: std::format("{}_{}_packed_ng", normal ? normal->name : "$identitynormalmap",
-							specular ? specular->name : "00000000");
-					result.alpha = std::format("{}_packed_a", color->name);
-
-					const auto written =
-						write_packed_image(color, result.color_specular, color_specular, DXGI_FORMAT_BC7_UNORM, zonetool::iw7::TS_COLOR_SPECULAR_MAP,
+						if (!write_packed_image(color, result.color_specular, color_specular, DXGI_FORMAT_BC7_UNORM, zonetool::iw7::TS_COLOR_SPECULAR_MAP,
 							zonetool::iw7::IMG_DISK_FLAG_GAMMA_SRGB | zonetool::iw7::IMG_DISK_FLAG_PACKED_ATLAS | zonetool::iw7::IMG_DISK_FLAG_AUTOMETALNESS,
-							DirectX::TEX_FILTER_DEFAULT | DirectX::TEX_FILTER_SRGB)
-						&& write_packed_image(color, result.normal_gloss, normal_gloss, DXGI_FORMAT_BC7_UNORM, zonetool::iw7::TS_NORMAL_OCCLUSSION_GLOSS_MAP,
-							zonetool::iw7::IMG_DISK_FLAG_NORMAL_OCCLUSON_GLOSS | zonetool::iw7::IMG_DISK_FLAG_GAMMA_SRGB | zonetool::iw7::IMG_DISK_FLAG_PACKED_ATLAS,
-							DirectX::TEX_FILTER_DEFAULT)
-						&& write_packed_image(color, result.alpha, alpha, DXGI_FORMAT_BC4_UNORM, zonetool::iw7::TS_ALPHA_REVEAL_THICKNESS_MAP,
-							zonetool::iw7::IMG_DISK_FLAG_GAMMA_SRGB | zonetool::iw7::IMG_DISK_FLAG_PACKED_ATLAS,
-							DirectX::TEX_FILTER_DEFAULT);
-					if (!written)
+							DirectX::TEX_FILTER_DEFAULT | DirectX::TEX_FILTER_SRGB))
+						{
+							ZONETOOL_WARNING("Cannot pack images of \"%s\"", color->name);
+							return {};
+						}
+					}
+
+					if (need_ng)
 					{
-						ZONETOOL_WARNING("Cannot pack images of \"%s\"", color->name);
-						return {};
+						const auto normal_width = normal_pixels ? normal_pixels->GetImage(0, 0, 0)->width : width;
+						const auto normal_height = normal_pixels ? normal_pixels->GetImage(0, 0, 0)->height : height;
+						DirectX::ScratchImage normal_gloss;
+						{
+							const timing::scoped_bucket b(g_img_acc, "dump_packed:build_ng");
+							normal_gloss = build_rgba(normal_width, normal_height, [&](const std::size_t x, const std::size_t y, std::uint8_t* out)
+							{
+								auto normal_x = 0.0f;
+								auto normal_y = 0.0f;
+								if (normal_pixels)
+								{
+									const auto* source = sample_nearest(*normal_pixels->GetImage(0, 0, 0), x, y, normal_width, normal_height);
+									normal_x = signed_normal ? source[0] : source[0] * 2.0f - 1.0f;
+									normal_y = signed_normal ? source[1] : source[1] * 2.0f - 1.0f;
+								}
+
+								const auto normal_z = std::sqrt(std::max(0.0f, 1.0f - normal_x * normal_x - normal_y * normal_y));
+								const auto inverse_length = 1.0f / std::max(std::fabs(normal_x) + std::fabs(normal_y) + normal_z, 1e-6f);
+
+								auto gloss = 64.0f / 255.0f;
+								if (specular_pixels)
+								{
+									const auto inverse = 1.0f - sample_nearest(*specular_pixels->GetImage(0, 0, 0), x, y, normal_width, normal_height)[3] * 0.8f;
+									gloss = 1.0f - inverse * inverse;
+								}
+
+								out[0] = to_unorm8(gloss);
+								out[1] = to_unorm8((normal_x + normal_y) * inverse_length * 0.5f + 0.5f);
+								out[2] = occlusion_pixels ? to_unorm8(sample_nearest(*occlusion_pixels->GetImage(0, 0, 0), x, y, normal_width, normal_height)[0]) : 255;
+								out[3] = to_unorm8((normal_x - normal_y) * inverse_length * 0.5f + 0.5f);
+							});
+						}
+						if (!write_packed_image(color, result.normal_gloss, normal_gloss, DXGI_FORMAT_BC7_UNORM, zonetool::iw7::TS_NORMAL_OCCLUSSION_GLOSS_MAP,
+							zonetool::iw7::IMG_DISK_FLAG_NORMAL_OCCLUSON_GLOSS | zonetool::iw7::IMG_DISK_FLAG_GAMMA_SRGB | zonetool::iw7::IMG_DISK_FLAG_PACKED_ATLAS,
+							DirectX::TEX_FILTER_DEFAULT))
+						{
+							ZONETOOL_WARNING("Cannot pack images of \"%s\"", color->name);
+							return {};
+						}
+					}
+
+					if (need_a)
+					{
+						const auto& color_image = *color_pixels->GetImage(0, 0, 0);
+						DirectX::ScratchImage alpha;
+						{
+							const timing::scoped_bucket b(g_img_acc, "dump_packed:build_alpha");
+							alpha = build_rgba(width, height, [&](const std::size_t x, const std::size_t y, std::uint8_t* out)
+							{
+								out[0] = to_unorm8(sample_nearest(color_image, x, y, width, height)[3]);
+								out[1] = out[0];
+								out[2] = out[0];
+								out[3] = 255;
+							});
+						}
+						if (!write_packed_image(color, result.alpha, alpha, DXGI_FORMAT_BC4_UNORM, zonetool::iw7::TS_ALPHA_REVEAL_THICKNESS_MAP,
+							zonetool::iw7::IMG_DISK_FLAG_GAMMA_SRGB | zonetool::iw7::IMG_DISK_FLAG_PACKED_ATLAS,
+							DirectX::TEX_FILTER_DEFAULT))
+						{
+							ZONETOOL_WARNING("Cannot pack images of \"%s\"", color->name);
+							return {};
+						}
 					}
 
 					return result;
@@ -1034,6 +1572,7 @@ namespace zonetool::h1
 
 			std::string dump_reveal(GfxImage* asset, const float sharpness)
 			{
+				const timing::scoped_bucket total_b(g_img_acc, "dump_reveal:total");
 				if (auto* loaded = db_find_x_asset_header_safe(ASSET_TYPE_IMAGE, asset->name).image)
 				{
 					asset = loaded;
@@ -1044,7 +1583,8 @@ namespace zonetool::h1
 				const auto table = get_reveal_table(sharpness, DirectX::IsSRGB(format));
 				const auto folder = asset->streamed ? "streamed_images\\"s : "images\\"s;
 				const auto header_path = folder + clean_name(name) + ".iw7Image";
-				if (utils::io::file_exists(filesystem::get_dump_path() + header_path))
+				output_claim claim(header_path);
+				if (!claim.acquired())
 				{
 					return name;
 				}
@@ -1054,7 +1594,8 @@ namespace zonetool::h1
 				new_asset->name = name.data();
 
 				std::optional<std::string> resident;
-				for (auto i = 0u; asset->streamed && i < 4; i++)
+				const auto max_stream = max_allowed_stream(asset);
+				for (auto i = 0u; asset->streamed && i <= max_stream; i++)
 				{
 					if (!asset->streams[i].levelCountAndSize.levelCount)
 					{
@@ -1108,11 +1649,13 @@ namespace zonetool::h1
 				}
 
 				write.close();
+				claim.commit();
 				return name;
 			}
 
 			std::string dump_legacy_specular(GfxImage* asset, const float env_map_min)
 			{
+				const timing::scoped_bucket total_b(g_img_acc, "dump_legacy_spec:total");
 				if (!asset || !asset->name || !*asset->name || asset->name == "$black"sv || asset->name == "$zero"sv)
 				{
 					return asset && asset->name ? asset->name : "$zero";
@@ -1138,7 +1681,8 @@ namespace zonetool::h1
 				const auto name = std::format("{}~ls{}", base_name, std::lround(clamped_min * 100.0f));
 				const auto folder = asset->streamed ? "streamed_images\\"s : "images\\"s;
 				const auto header_path = folder + clean_name(name) + ".iw7Image";
-				if (!utils::flags::has_flag("no_cache") && utils::io::file_exists(filesystem::get_dump_path() + header_path))
+				output_claim claim(header_path);
+				if (!claim.acquired())
 				{
 					return name;
 				}
@@ -1185,7 +1729,8 @@ namespace zonetool::h1
 
 				const auto format = static_cast<DXGI_FORMAT>(asset->imageFormat);
 				std::optional<std::string> resident;
-				for (auto i = 0u; asset->streamed && i < 4; i++)
+				const auto max_stream = max_allowed_stream(asset);
+				for (auto i = 0u; asset->streamed && i <= max_stream; i++)
 				{
 					if (!asset->streams[i].levelCountAndSize.levelCount)
 					{
@@ -1239,11 +1784,13 @@ namespace zonetool::h1
 				}
 
 				write.close();
+				claim.commit();
 				return name;
 			}
 
 			std::string dump_packed_reveal(GfxImage* color, GfxImage* reveal, const float sharpness)
 			{
+				const timing::scoped_bucket total_b(g_img_acc, "dump_packed_reveal:total");
 				color = color && color->name[0] != '$' ? find_loaded_image(color) : nullptr;
 				reveal = find_loaded_image(reveal);
 				if (!reveal)
@@ -1255,8 +1802,8 @@ namespace zonetool::h1
 					? std::format("{}_{}~pr{}", color->name, reveal->name, std::lround(sharpness * 10.0f))
 					: std::format("{}~pr{}", reveal->name, std::lround(sharpness * 10.0f));
 				const auto cleaned = clean_name(name);
-				if (utils::io::file_exists(filesystem::get_dump_path() + "images\\"s + cleaned + ".iw7Image")
-					|| utils::io::file_exists(filesystem::get_dump_path() + "streamed_images\\"s + cleaned + ".iw7Image"))
+				if (is_output_ready("images\\"s + cleaned + ".iw7Image")
+					|| is_output_ready("streamed_images\\"s + cleaned + ".iw7Image"))
 				{
 					return name;
 				}
@@ -1300,6 +1847,7 @@ namespace zonetool::h1
 
 			std::string dump_detail_color(GfxImage* color, GfxImage* detail, const bool mask_alpha)
 			{
+				const timing::scoped_bucket total_b(g_img_acc, "dump_detail_color:total");
 				color = find_loaded_image(color);
 				detail = find_loaded_image(detail);
 				if (!color || !detail)
@@ -1309,8 +1857,8 @@ namespace zonetool::h1
 
 				const auto name = std::format("{}_{}", color->name, detail->name);
 				const auto cleaned = clean_name(name);
-				if (!utils::flags::has_flag("no_cache") && (utils::io::file_exists(filesystem::get_dump_path() + "images\\"s + cleaned + ".iw7Image")
-					|| utils::io::file_exists(filesystem::get_dump_path() + "streamed_images\\"s + cleaned + ".iw7Image")))
+				if (is_output_ready("images\\"s + cleaned + ".iw7Image")
+					|| is_output_ready("streamed_images\\"s + cleaned + ".iw7Image"))
 				{
 					return name;
 				}
@@ -1367,6 +1915,7 @@ namespace zonetool::h1
 
 			void dump_scaled_bc6h_cube(GfxImage* asset, const float scale)
 			{
+				const timing::scoped_bucket total_b(g_img_acc, "dump_scaled_bc6h:total");
 				if (!asset || !asset->name)
 				{
 					return;

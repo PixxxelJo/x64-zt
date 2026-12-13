@@ -172,6 +172,7 @@ namespace zonetool::t7
 				vec3 origin{};
 				vec3 axis{};
 				float radius = 0.0f;
+				float tube = 0.0f;
 				float half_angle = 0.0f;
 				vec3 hull_min{}, hull_max{};
 			};
@@ -192,7 +193,7 @@ namespace zonetool::t7
 						return false;
 					}
 				}
-				if (l.spot && dist > 0.001f)
+				if (l.spot && l.tube <= 0.0f && dist > 0.001f)
 				{
 					const auto theta = std::acos(std::clamp(dot(delta, l.axis.data()) / dist, -1.0f, 1.0f));
 					if (theta > l.half_angle + std::asin(std::min(1.0f, r / dist)))
@@ -446,10 +447,11 @@ namespace zonetool::t7
 				const auto tube = std::sqrt(src.bulbLength[0] * src.bulbLength[0] + src.bulbLength[1] * src.bulbLength[1]
 					+ src.bulbLength[2] * src.bulbLength[2]);
 				const auto hull_radius = (l.radius + tube) * 1.05f;
+				l.tube = tube;
 				l.radius = hull_radius;
-				auto p = l.spot && l.half_angle < wide_spot_cutoff ? spot_proxy(src.origin, l.axis, l.half_angle, hull_radius)
+				auto p = l.spot && l.tube <= 0.0f && l.half_angle < wide_spot_cutoff ? spot_proxy(src.origin, l.axis, l.half_angle, hull_radius)
 					: omni_proxy(src.origin, hull_radius);
-				spots_as_spheres += l.spot && l.half_angle >= wide_spot_cutoff;
+				spots_as_spheres += l.spot && (l.tube > 0.0f || l.half_angle >= wide_spot_cutoff);
 
 				auto& dest = world->frustumLights[i];
 				dest.vertexCount = static_cast<unsigned int>(p.vertices.size());

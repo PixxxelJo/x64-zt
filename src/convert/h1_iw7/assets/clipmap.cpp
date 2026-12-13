@@ -1,4 +1,5 @@
 #include <std_include.hpp>
+#include <timing.hpp>
 
 #include "../include.hpp"
 #include "clipmap.hpp"
@@ -583,6 +584,7 @@ namespace zonetool::h1
 				void add_static_model_triangles(clipMap_t* asset, std::vector<target::navpower::builder::triangle>& triangles)
 				{
 					const auto& models = asset->info.sCollisionData;
+					std::unordered_map<const XModel*, decltype(xmodel::collision_triangles(nullptr))> model_tri_cache;
 					for (auto i = 0u; models.staticModelList && i < models.numStaticModels; i++)
 					{
 						const auto& model = models.staticModelList[i];
@@ -591,7 +593,13 @@ namespace zonetool::h1
 							continue;
 						}
 
-						for (const auto& source : xmodel::collision_triangles(model.xmodel))
+						auto it = model_tri_cache.find(model.xmodel);
+						if (it == model_tri_cache.end())
+						{
+							it = model_tri_cache.emplace(model.xmodel, xmodel::collision_triangles(model.xmodel)).first;
+						}
+
+						for (const auto& source : it->second)
 						{
 							if ((source.contents & (target::PHYSICS_CONTENTS_SOLID | target::PHYSICS_CONTENTS_PLAYERCLIP)) == 0)
 							{
@@ -665,7 +673,7 @@ namespace zonetool::h1
 				}
 			}
 
-			target::clipMap_t* convert(clipMap_t* asset, utils::memory::allocator& allocator)
+			target::clipMap_t* convert(clipMap_t* asset, utils::memory::allocator& allocator, const shared::source& clip, timing::accumulator& acc)
 			{
 				const auto new_asset = allocator.allocate<target::clipMap_t>();
 
@@ -696,11 +704,16 @@ namespace zonetool::h1
 					new_asset->staticModelCollisionModelList.staticModelIndex[i] = static_cast<int>(i);
 				}
 
-				const auto clip = make_source(asset);
 				std::vector<builder::shape_tag> world_tags;
-				map_ents_builder::build_world_shape(shared::extract_world(clip), new_asset, allocator, world_tags);
+				{
+					const timing::scoped_bucket b(acc, "build_world_shape");
+					map_ents_builder::build_world_shape(shared::extract_world(clip), new_asset, allocator, world_tags);
+				}
 
-				new_asset->mapEnts = generate_mapents(asset, clip, allocator, world_tags);
+				{
+					const timing::scoped_bucket b(acc, "generate_mapents");
+					new_asset->mapEnts = generate_mapents(asset, clip, allocator, world_tags);
+				}
 
 				new_asset->stageCount = asset->stageCount;
 				new_asset->stages = allocator.allocate_array<target::Stage>(asset->stageCount);
@@ -730,18 +743,41 @@ namespace zonetool::h1
 				return new_asset;
 			}
 
+			target::clipMap_t* convert(clipMap_t* asset, utils::memory::allocator& allocator)
+			{
+				timing::accumulator acc;
+				const auto clip = make_source(asset);
+				return convert(asset, allocator, clip, acc);
+			}
+
 			void dump(clipMap_t* asset)
 			{
-				utils::memory::allocator allocator;
-				const auto new_asset = convert(asset, allocator);
-
-				if (new_asset->mapEnts)
+				timing::accumulator acc;
+				shared::source clip;
 				{
-					target::map_ents::dump(new_asset->mapEnts);
+					const timing::scoped_bucket b(acc, "make_source");
+					clip = make_source(asset);
 				}
 
-				target::clip_map::dump(new_asset);
-				dump_navmesh(asset, make_source(asset));
+				utils::memory::allocator allocator;
+				const auto new_asset = convert(asset, allocator, clip, acc);
+
+				{
+					const timing::scoped_bucket b(acc, "dump_clip_and_ents");
+					if (new_asset->mapEnts)
+					{
+						target::map_ents::dump(new_asset->mapEnts);
+					}
+
+					target::clip_map::dump(new_asset);
+				}
+
+				{
+					const timing::scoped_bucket b(acc, "dump_navmesh");
+					dump_navmesh(asset, clip);
+				}
+
+				acc.print_summary("h1_iw7 clip_map::dump");
 			}
 
 			const std::vector<std::string>& scriptable_anims()

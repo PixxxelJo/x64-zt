@@ -1,6 +1,7 @@
 #include <std_include.hpp>
 #include "iw7.hpp"
 #include "zone/loader.hpp"
+#include <zone/reference_zone.hpp>
 
 #include <game.hpp>
 #include <io/output_cache.hpp>
@@ -166,13 +167,14 @@ namespace zonetool::iw7
 		std::vector<std::unique_ptr<loaded_zone>> load_required_zones(const converter* converter, const std::filesystem::path& zone_path)
 		{
 			std::vector<std::unique_ptr<loaded_zone>> zones;
-			if (!converter || !converter->required_zones)
+			if (!converter)
 			{
 				return zones;
 			}
 
 			const auto zone_name = zone_path.stem().string();
-			for (const auto& name : converter->required_zones(zone_name))
+			const auto names = converter->required_zones ? converter->required_zones(zone_name) : std::vector<std::string>{};
+			for (const auto& name : names)
 			{
 				if (name == zone_name)
 				{
@@ -189,6 +191,9 @@ namespace zonetool::iw7
 				ZONETOOL_INFO("Loading required zone \"%s\"...", name.data());
 				zones.emplace_back(load_zone(*path));
 			}
+
+			reference_zone::load(zones, zone_name, [](const std::string& name) { return game_files::find_zone(name); },
+				[](const std::filesystem::path& path) { return load_zone(path); });
 
 			return zones;
 		}
@@ -283,6 +288,23 @@ namespace zonetool::iw7
 					get_asset_name(asset.type, asset.header), e.what());
 			}
 		}
+
+		reference_zone::dump(*zone, required_zones, [&](const loaded_asset& asset)
+		{
+			if (!is_dumped_type(asset.type))
+			{
+				return;
+			}
+
+			try
+			{
+				converter->dump_asset(asset.type, asset.header);
+			}
+			catch (const std::exception& e)
+			{
+				ZONETOOL_ERROR("Failed to dump %s \"%s\": %s", type_to_string(asset.type), get_asset_name(asset.type, asset.header), e.what());
+			}
+		});
 
 		write_asset_csv(*zone, converter);
 		if (converter && converter->finish)
