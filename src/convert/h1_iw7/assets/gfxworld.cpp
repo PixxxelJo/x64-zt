@@ -1949,7 +1949,11 @@ namespace zonetool::h1
 							&& src_lighting->vertexLightingInfo.lightingValues != nullptr
 							&& is_vertexlit_model(src_draw_inst.model);
 
-						new_asset->dpvs.smodelDrawInsts[i].modelLightmapInfo.lightmapIndex = -1;
+						new_asset->dpvs.smodelDrawInsts[i].modelLightmapInfo.offset[0] = 0.0f;
+						new_asset->dpvs.smodelDrawInsts[i].modelLightmapInfo.offset[1] = 0.0f;
+						new_asset->dpvs.smodelDrawInsts[i].modelLightmapInfo.scale[0] = 1.0f;
+						new_asset->dpvs.smodelDrawInsts[i].modelLightmapInfo.scale[1] = 1.0f;
+						new_asset->dpvs.smodelDrawInsts[i].modelLightmapInfo.lightmapIndex = nolm_index;
 						new_asset->dpvs.smodelDrawInsts[i].vertexLightingInfo.numLightingValues = 0;
 						new_asset->dpvs.smodelDrawInsts[i].vertexLightingInfo.lightingValues = nullptr;
 
