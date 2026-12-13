@@ -2,6 +2,7 @@
 
 #include "../include.hpp"
 #include "xmodel.hpp"
+#include "particle_system.hpp"
 
 #include <iw7/assets/xmodel.hpp>
 #include <iw7/assets/physics_asset.hpp>
@@ -435,6 +436,7 @@ namespace zonetool::h1
 				{
 					if (asset->materialHandles[i])
 					{
+						particle_system::require_material(asset->materialHandles[i]->name);
 						const auto material = allocator.allocate<zonetool::iw7::Material>();
 						material->name = asset->materialHandles[i]->name;
 						new_asset->materialHandles[i] = material;
@@ -449,6 +451,10 @@ namespace zonetool::h1
 
 				for (auto i = 0; i < asset->numLods; i++)
 				{
+					if (asset->lodInfo[i].modelSurfs && asset->lodInfo[i].modelSurfs->name)
+					{
+						particle_system::require_surfs(asset->lodInfo[i].modelSurfs->name);
+					}
 					new_asset->lodInfo[i].dist = asset->lodInfo[i].dist;
 					new_asset->lodInfo[i].numsurfs = asset->lodInfo[i].numsurfs;
 					new_asset->lodInfo[i].surfIndex = asset->lodInfo[i].surfIndex;
@@ -479,6 +485,7 @@ namespace zonetool::h1
 				REINTERPRET_CAST_SAFE(invHighMipRadius);
 
 				const auto mesh = collision_mesh(asset, 0.03125f);
+				const auto root_bone = asset->numBones > 0 && asset->boneNames ? SL_ConvertToString(asset->boneNames[0]) : nullptr;
 				const auto dyn_req = dynamic_physics_requests.find(asset->name);
 				if (dyn_req != dynamic_physics_requests.end())
 				{
@@ -486,10 +493,12 @@ namespace zonetool::h1
 				}
 				if (!new_asset->physicsAsset)
 				{
-					new_asset->physicsAsset = target::model_physics::static_physics_asset(asset->name, mesh, allocator);
+					target::model_physics::build_static_physics(new_asset, asset->name, root_bone, mesh, allocator);
 				}
-				const auto root_bone = asset->numBones > 0 && asset->boneNames ? SL_ConvertToString(asset->boneNames[0]) : nullptr;
-				target::model_physics::add_physics_lod(new_asset, root_bone, mesh, allocator);
+				else
+				{
+					target::model_physics::add_physics_lod(new_asset, root_bone, mesh, allocator);
+				}
 				new_asset->physicsFXShape = nullptr;
 
 				new_asset->unknownIndex = 0xFF;

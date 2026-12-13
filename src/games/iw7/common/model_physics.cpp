@@ -53,8 +53,22 @@ namespace zonetool::iw7
 
 		unsigned int static_body_contents()
 		{
-			const auto value = std::getenv("ZT_MODELS_SOLID");
-			return value && value[0] == '1' ? 0x32180u : 0x3180u;
+			static const unsigned int contents = []()
+			{
+				const auto value = std::getenv("ZT_MODELS_SOLID");
+				return value && value[0] == '1' ? 0x32180u : 0x3180u;
+			}();
+			return contents;
+		}
+
+		bool model_physics_lod_enabled()
+		{
+			static const bool enabled = []()
+			{
+				const auto disabled = std::getenv("ZT_MODEL_PHYSICS_LOD");
+				return !(disabled && disabled[0] == '0');
+			}();
+			return enabled;
 		}
 
 		PhysicsAsset* make_physics_asset(const char* name, const std::vector<std::uint8_t>& blob, utils::memory::allocator& allocator)
@@ -89,8 +103,7 @@ namespace zonetool::iw7
 
 		void add_physics_lod(XModel* model, const char* root_bone, const havok::builder::mesh_input& mesh, utils::memory::allocator& allocator)
 		{
-			const auto disabled = std::getenv("ZT_MODEL_PHYSICS_LOD");
-			if ((disabled && disabled[0] == '0') || mesh.triangles.empty() || !model->physicsAsset || !root_bone || !*root_bone)
+			if (!model_physics_lod_enabled() || mesh.triangles.empty() || !model->physicsAsset || !root_bone || !*root_bone)
 			{
 				return;
 			}
@@ -114,6 +127,44 @@ namespace zonetool::iw7
 			model->physicsLODDataSize = static_cast<unsigned int>(blob.size());
 			model->physicsLODData = allocator.allocate_array<char>(blob.size());
 			std::memcpy(model->physicsLODData, blob.data(), blob.size());
+			model->physicsLODDataNameCount = 1;
+			model->physicsLODDataNames = allocator.allocate_array<scr_string_t>(1);
+			model->physicsLODDataNames[0] = static_cast<scr_string_t>(SL_GetString((std::string(model->name) + "_lod0").data()));
+		}
+
+		void build_static_physics(XModel* model, const char* name, const char* root_bone, const havok::builder::mesh_input& mesh, utils::memory::allocator& allocator)
+		{
+			if (mesh.triangles.empty())
+			{
+				model->physicsAsset = nullptr;
+				return;
+			}
+
+			havok::builder::physics_asset_input input{};
+			input.body_name = name;
+			input.body_contents = static_body_contents();
+
+			std::string bone_name;
+			if (model_physics_lod_enabled() && root_bone && *root_bone)
+			{
+				bone_name = root_bone;
+				std::transform(bone_name.begin(), bone_name.end(), bone_name.begin(),
+					[](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			}
+
+			std::vector<std::uint8_t> asset_blob;
+			std::vector<std::uint8_t> lod_blob;
+			havok::builder::build_model_physics_pair(mesh, input, bone_name, static_body_contents(), asset_blob, lod_blob);
+
+			model->physicsAsset = asset_blob.empty() ? nullptr : make_physics_asset(name, asset_blob, allocator);
+			if (!model->physicsAsset || lod_blob.empty())
+			{
+				return;
+			}
+
+			model->physicsLODDataSize = static_cast<unsigned int>(lod_blob.size());
+			model->physicsLODData = allocator.allocate_array<char>(lod_blob.size());
+			std::memcpy(model->physicsLODData, lod_blob.data(), lod_blob.size());
 			model->physicsLODDataNameCount = 1;
 			model->physicsLODDataNames = allocator.allocate_array<scr_string_t>(1);
 			model->physicsLODDataNames[0] = static_cast<scr_string_t>(SL_GetString((std::string(model->name) + "_lod0").data()));

@@ -17,5 +17,6 @@ namespace zonetool::iw7
 		PhysicsAsset* make_physics_asset(const char* name, const std::vector<std::uint8_t>& blob, utils::memory::allocator& allocator);
 		PhysicsAsset* static_physics_asset(const char* name, const havok::builder::mesh_input& mesh, utils::memory::allocator& allocator);
 		void add_physics_lod(XModel* model, const char* root_bone, const havok::builder::mesh_input& mesh, utils::memory::allocator& allocator);
+		void build_static_physics(XModel* model, const char* name, const char* root_bone, const havok::builder::mesh_input& mesh, utils::memory::allocator& allocator);
 	}
 }

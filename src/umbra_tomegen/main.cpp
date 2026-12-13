@@ -111,7 +111,7 @@ namespace
 		std::vector<scene_object> objects;
 	};
 
-	bool load_scene(const char* path, loaded_scene& out)
+	bool load_scene(const char* path, loaded_scene& out, const bool keep_geometry = true)
 	{
 		std::vector<unsigned char> data;
 		if (!read_file(path, data))
@@ -190,8 +190,11 @@ namespace
 
 			models.push_back(inserted);
 			out.triangle_count += model.triangle_count;
-			out.model_vertices.push_back(vertices);
-			out.model_indices.push_back(indices);
+			if (keep_geometry)
+			{
+				out.model_vertices.push_back(vertices);
+				out.model_indices.push_back(indices);
+			}
 		}
 
 		Umbra::Matrix4x4 identity{};
@@ -936,7 +939,7 @@ namespace
 
 		const auto started = std::chrono::steady_clock::now();
 		loaded_scene scene;
-		if (!load_scene(scene_path, scene))
+		if (!load_scene(scene_path, scene, false))
 		{
 			return 3;
 		}

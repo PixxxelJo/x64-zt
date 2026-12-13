@@ -1,5 +1,7 @@
 #include "tome.hpp"
 #include "../win_include.hpp"
+#include "../cryptography.hpp"
+#include "../flags.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -135,18 +137,25 @@ namespace utils::umbra
 			return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 		}
 
-		bool write_scene(const std::string& path, const tome_input& input, std::string& error)
+		std::vector<unsigned char> serialize_scene(const tome_input& input)
 		{
-			std::ofstream file(path, std::ios::binary);
-			if (!file)
+			std::size_t total = sizeof(scene_header)
+				+ input.objects.size() * sizeof(scene_object)
+				+ input.view_volumes.size() * sizeof(scene_view_volume)
+				+ input.seed_points.size() * sizeof(scene_seed_point);
+			for (const auto& model : input.models)
 			{
-				error = "cannot write scene \"" + path + "\"";
-				return false;
+				total += sizeof(scene_model)
+					+ model.vertices.size() * sizeof(float)
+					+ model.indices.size() * sizeof(std::uint32_t);
 			}
 
-			const auto put = [&file](const void* data, const std::size_t size)
+			std::vector<unsigned char> out;
+			out.reserve(total);
+			const auto put = [&out](const void* data, const std::size_t size)
 			{
-				file.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+				const auto* bytes = static_cast<const unsigned char*>(data);
+				out.insert(out.end(), bytes, bytes + size);
 			};
 
 			scene_header header{};
@@ -187,12 +196,53 @@ namespace utils::umbra
 				put(&entry, sizeof(entry));
 			}
 
+			return out;
+		}
+
+		bool write_bytes(const std::string& path, const unsigned char* data, const std::size_t size)
+		{
+			std::ofstream file(path, std::ios::binary);
 			if (!file)
 			{
-				error = "short write to scene \"" + path + "\"";
 				return false;
 			}
-			return true;
+			file.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+			return static_cast<bool>(file);
+		}
+
+		std::string umbra_cache_path(const std::vector<unsigned char>& scene_bytes, const std::string& generator)
+		{
+			const auto local_app_data = env_string("LOCALAPPDATA");
+			if (local_app_data.empty())
+			{
+				return {};
+			}
+
+			WIN32_FILE_ATTRIBUTE_DATA attr{};
+			std::uint64_t gen_size = 0;
+			std::uint64_t gen_mtime = 0;
+			if (GetFileAttributesExA(generator.c_str(), GetFileExInfoStandard, &attr))
+			{
+				gen_size = (static_cast<std::uint64_t>(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
+				gen_mtime = (static_cast<std::uint64_t>(attr.ftLastWriteTime.dwHighDateTime) << 32)
+					| attr.ftLastWriteTime.dwLowDateTime;
+			}
+
+			std::string key_buf;
+			key_buf.reserve(64 + scene_bytes.size());
+			key_buf.append("zt_umbra_v1:");
+			key_buf.append(std::to_string(gen_size));
+			key_buf.push_back(':');
+			key_buf.append(std::to_string(gen_mtime));
+			key_buf.push_back(':');
+			key_buf.append(reinterpret_cast<const char*>(scene_bytes.data()), scene_bytes.size());
+
+			const auto hash = utils::cryptography::sha256::compute(key_buf, true);
+			const auto root = local_app_data + "\\zonetool";
+			CreateDirectoryA(root.c_str(), nullptr);
+			const auto dir = root + "\\umbra";
+			CreateDirectoryA(dir.c_str(), nullptr);
+			return dir + "\\" + hash + ".tome";
 		}
 
 		bool read_file(const std::string& path, std::vector<unsigned char>& out)
@@ -343,6 +393,26 @@ namespace utils::umbra
 			}
 		}
 
+		const auto scene_bytes = serialize_scene(input);
+		const auto cache_path = umbra_cache_path(scene_bytes, generator);
+		if (!cache_path.empty() && !utils::flags::has_flag("no_cache"))
+		{
+			std::vector<unsigned char> cached;
+			if (read_file(cache_path, cached) && !cached.empty())
+			{
+				tome_stats cached_stats{};
+				std::string cached_reason;
+				if (inspect_tome(cached.data(), cached.size(), cached_stats)
+					&& is_tome_accepted_by_iw7(cached.data(), cached.size(), cached_reason))
+				{
+					result.data = std::move(cached);
+					result.stats = cached_stats;
+					log("cache hit (" + std::to_string(result.data.size()) + " bytes)");
+					return true;
+				}
+			}
+		}
+
 		auto work_directory = input.work_directory;
 		if (work_directory.empty())
 		{
@@ -358,8 +428,9 @@ namespace utils::umbra
 		const auto log_path = base + ".umbra.log";
 		const auto output_path = base + ".tomegen.log";
 
-		if (!write_scene(scene_path, input, result.error))
+		if (!write_bytes(scene_path, scene_bytes.data(), scene_bytes.size()))
 		{
+			result.error = "cannot write scene \"" + scene_path + "\"";
 			return false;
 		}
 
@@ -413,6 +484,15 @@ namespace utils::umbra
 			result.error = "generated tome would be rejected by IW7: " + reason;
 			result.data.clear();
 			return false;
+		}
+
+		if (!cache_path.empty())
+		{
+			const auto tmp_path = cache_path + ".tmp";
+			if (write_bytes(tmp_path, result.data.data(), result.data.size()))
+			{
+				MoveFileExA(tmp_path.c_str(), cache_path.c_str(), MOVEFILE_REPLACE_EXISTING);
+			}
 		}
 
 		if (!input.keep_files)

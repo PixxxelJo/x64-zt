@@ -3,6 +3,7 @@
 
 #include "../include.hpp"
 #include "clipmap.hpp"
+#include "particle_system.hpp"
 #include "xmodel.hpp"
 
 #include <iw7/assets/clipmap.hpp>
@@ -259,6 +260,7 @@ namespace zonetool::h1
 						{
 							continue;
 						}
+						particle_system::require_model(model->name);
 
 						const auto anim = find_scriptable_idle_anim(inst.def);
 						result.append("{\n");
@@ -449,6 +451,10 @@ namespace zonetool::h1
 							}
 
 							std::memcpy(&new_dynent_def->pose, &dynent_def->pose, sizeof(GfxPlacement));
+							if (dynent_def->baseModel && dynent_def->baseModel->name && *dynent_def->baseModel->name)
+							{
+								particle_system::require_model(dynent_def->baseModel->name);
+							}
 							new_dynent_def->baseModel = dynent_def->baseModel ? model_reference(dynent_def->baseModel->name, allocator) : nullptr;
 							new_dynent_def->brushModel = dynent_def->brushModel;
 							new_dynent_def->noPhysics = false;
@@ -693,6 +699,10 @@ namespace zonetool::h1
 					auto& model = new_asset->staticModelList[i];
 
 					model.xmodel = source.xmodel ? model_reference(source.xmodel->name, allocator) : nullptr;
+					if (source.xmodel && source.xmodel->name)
+					{
+						particle_system::require_model(source.xmodel->name);
+					}
 					std::memcpy(model.origin, source.origin, sizeof(model.origin));
 					std::memcpy(model.invScaledAxis, source.invScaledAxis, sizeof(model.invScaledAxis));
 				}

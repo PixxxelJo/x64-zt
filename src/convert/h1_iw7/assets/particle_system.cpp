@@ -12,6 +12,7 @@
 
 #include <utils/string.hpp>
 
+#include <mutex>
 #include <regex>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,12 +27,17 @@ namespace zonetool::h1
 			{
 				namespace target = zonetool::iw7;
 
+				std::mutex g_track_mutex;
 				std::vector<FxEffectDef*> pending_effects;
 				std::unordered_set<std::string> seen_effects;
 				std::unordered_set<std::string> dumped_models;
 				std::unordered_set<std::string> dumped_surfs;
 				std::unordered_set<std::string> dumped_materials;
 				std::unordered_set<std::string> dumped_images;
+				std::unordered_set<std::string> required_models;
+				std::unordered_set<std::string> required_surfs;
+				std::unordered_set<std::string> required_materials;
+				std::unordered_set<std::string> required_images;
 				std::unordered_map<std::string, std::string> shared_unlit_aliases;
 				float g_fx_sky_intensity = 10.0f;
 
@@ -1468,22 +1474,74 @@ namespace zonetool::h1
 
 			void mark_dumped_model(const char* name)
 			{
-				if (name && *name) dumped_models.insert(name);
+				if (name && *name)
+				{
+					std::lock_guard lock(g_track_mutex);
+					dumped_models.insert(name);
+				}
 			}
 
 			void mark_dumped_surfs(const char* name)
 			{
-				if (name && *name) dumped_surfs.insert(name);
+				if (name && *name)
+				{
+					std::lock_guard lock(g_track_mutex);
+					dumped_surfs.insert(name);
+				}
 			}
 
 			void mark_dumped_material(const char* name)
 			{
-				if (name && *name) dumped_materials.insert(name);
+				if (name && *name)
+				{
+					std::lock_guard lock(g_track_mutex);
+					dumped_materials.insert(name);
+				}
 			}
 
 			void mark_dumped_image(const char* name)
 			{
-				if (name && *name) dumped_images.insert(name);
+				if (name && *name)
+				{
+					std::lock_guard lock(g_track_mutex);
+					dumped_images.insert(name);
+				}
+			}
+
+			void require_model(const char* name)
+			{
+				if (name && *name)
+				{
+					std::lock_guard lock(g_track_mutex);
+					required_models.insert(name);
+				}
+			}
+
+			void require_surfs(const char* name)
+			{
+				if (name && *name)
+				{
+					std::lock_guard lock(g_track_mutex);
+					required_surfs.insert(name);
+				}
+			}
+
+			void require_material(const char* name)
+			{
+				if (name && *name)
+				{
+					std::lock_guard lock(g_track_mutex);
+					required_materials.insert(name);
+				}
+			}
+
+			void require_image(const char* name)
+			{
+				if (name && *name)
+				{
+					std::lock_guard lock(g_track_mutex);
+					required_images.insert(name);
+				}
 			}
 
 			void set_sky_intensity(const float sky_intensity)
@@ -1493,14 +1551,15 @@ namespace zonetool::h1
 
 			void finish()
 			{
-				if (pending_effects.empty())
+				if (pending_effects.empty() && required_models.empty() && required_surfs.empty()
+					&& required_materials.empty() && required_images.empty())
 				{
 					return;
 				}
 
 				const std::size_t initial_count = pending_effects.size();
-				std::unordered_set<std::string> used_models;
-				std::unordered_set<std::string> used_materials;
+				std::unordered_set<std::string> used_models = required_models;
+				std::unordered_set<std::string> used_materials = required_materials;
 				std::unordered_set<std::string> mat_used_lit;
 				std::unordered_set<std::string> mat_used_unlit;
 
@@ -1664,6 +1723,21 @@ namespace zonetool::h1
 					}
 				}
 
+				std::size_t extra_surfs = 0;
+				for (const auto& name : required_surfs)
+				{
+					if (dumped_surfs.contains(name))
+					{
+						continue;
+					}
+					if (auto* surfs = db_find_x_asset_header_safe(ASSET_TYPE_XMODEL_SURFS, name.c_str()).modelSurfs; surfs && surfs->surfs)
+					{
+						dumped_surfs.insert(name);
+						xsurface::dump(surfs);
+						extra_surfs++;
+					}
+				}
+
 				shared_unlit_aliases.clear();
 				std::size_t unlit_mats = 0;
 				for (const auto& name : used_materials)
@@ -1704,14 +1778,27 @@ namespace zonetool::h1
 					}
 				}
 
+				for (const auto& name : required_images)
+				{
+					if (dumped_images.contains(name))
+					{
+						continue;
+					}
+					if (auto* img = db_find_x_asset_header_safe(ASSET_TYPE_IMAGE, name.c_str()).image)
+					{
+						dumped_images.insert(name);
+						gfximage::dump(img);
+					}
+				}
+
 				for (auto* fx : pending_effects)
 				{
 					utils::memory::allocator allocator;
 					zonetool::iw7::particle_system::dump(convert(fx, allocator));
 				}
 
-				ZONETOOL_INFO("Dumped %zu particle systems (%zu from common), %zu extra models, %zu unlit effect materials",
-					pending_effects.size(), pending_effects.size() - initial_count, extra_models, unlit_mats);
+				ZONETOOL_INFO("Dumped %zu particle systems (%zu from common), %zu extra models, %zu extra surfs, %zu unlit effect materials",
+					pending_effects.size(), pending_effects.size() - initial_count, extra_models, extra_surfs, unlit_mats);
 
 				clear();
 			}
@@ -1724,6 +1811,10 @@ namespace zonetool::h1
 				dumped_surfs.clear();
 				dumped_materials.clear();
 				dumped_images.clear();
+				required_models.clear();
+				required_surfs.clear();
+				required_materials.clear();
+				required_images.clear();
 				shared_unlit_aliases.clear();
 				g_fx_sky_intensity = 10.0f;
 			}

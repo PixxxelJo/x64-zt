@@ -1101,7 +1101,11 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 			{
 				const auto world = header_as<source::GfxWorld>(header);
 				target::gfx_world::dump(world);
-				dump_level(world->name);
+				{
+					static std::mutex world_name_mutex;
+					std::lock_guard lock(world_name_mutex);
+					g_level_world = world->name ? world->name : "";
+				}
 				break;
 			}
 			case source::ASSET_TYPE_GLASSWORLD:
@@ -1132,11 +1136,6 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 				if (name.ends_with("_fx.gsc") && (name.starts_with("maps/mp/") || name.starts_with("maps/createfx/")))
 				{
 					g_level_scripts[name] = rawfile_text(rawfile);
-					if (!g_level_world.empty())
-					{
-						const auto world = g_level_world;
-						dump_level(world.data());
-					}
 				}
 
 				source::rawfile::dump(rawfile);
@@ -1303,15 +1302,33 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 
 			if (!g_level_world.empty())
 			{
-				const zonetool::timing::scoped_bucket b(finish_acc, "dump_level");
-				const auto world = g_level_world;
-				dump_level(world.c_str());
+				const auto map = utils::string::to_lower(std::filesystem::path(g_level_world).stem().string());
+				const auto ents_path = filesystem::get_dump_path() + std::format("maps\\mp\\{}.d3dbsp.ents", map);
+				std::string ents_text;
+				if (utils::io::read_file(ents_path, &ents_text))
+				{
+					const std::regex mdl_re(R"re((?:^|\n)497\s+"([^"]+)")re");
+					for (std::sregex_iterator it(ents_text.begin(), ents_text.end(), mdl_re), end; it != end; ++it)
+					{
+						const auto name = (*it)[1].str();
+						if (!name.empty() && name[0] != '*' && name[0] != '?')
+						{
+							target::particle_system::require_model(name.c_str());
+						}
+					}
+				}
 			}
 
 			target::particle_system::set_sky_intensity(g_sky_intensity);
 			{
 				const zonetool::timing::scoped_bucket b(finish_acc, "particle_system::finish");
 				target::particle_system::finish();
+			}
+			if (!g_level_world.empty())
+			{
+				const zonetool::timing::scoped_bucket b(finish_acc, "dump_level");
+				const auto world = g_level_world;
+				dump_level(world.c_str());
 			}
 			target::techset::stock_techsets stock_techsets;
 			{
@@ -1340,7 +1357,7 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 
 		std::vector<std::string> required_zones(const std::string&)
 		{
-			return {"common_core_mp", "patch_common_core_mp", "common_mp", "patch_common_mp"};
+			return {"code_post_gfx_mp", "techsets_common_core_mp", "common_core_mp", "patch_common_core_mp", "techsets_common_mp", "common_mp", "patch_common_mp"};
 		}
 	}
 

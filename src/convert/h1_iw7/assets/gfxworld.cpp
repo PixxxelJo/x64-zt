@@ -4,6 +4,7 @@
 #include "gfxworld.hpp"
 #include "comworld.hpp"
 #include "material.hpp"
+#include "particle_system.hpp"
 
 #include <iw7/assets/gfxworld.hpp>
 #include <iw7/assets/gfximage.hpp>
@@ -13,6 +14,7 @@
 #include <formats/lightgrid/sh.hpp>
 #include <formats/lightgrid/tree.hpp>
 #include <utils/umbra/tome.hpp>
+#include <parallel.hpp>
 
 #pragma warning( push )
 #pragma warning( disable : 4459 )
@@ -859,6 +861,7 @@ namespace zonetool::h1
 
 				umbra::tome_input input;
 				input.name = world->baseName ? world->baseName : "world";
+				input.params.thread_count = static_cast<std::uint32_t>(zonetool::parallel::detail::pool::instance().thread_count());
 
 				std::unordered_map<unsigned int, unsigned int> sorted_position;
 				sorted_position.reserve(world->dpvs.staticSurfaceCount);
@@ -909,12 +912,50 @@ namespace zonetool::h1
 					const auto& tris = asset->dpvs.surfaces[surface].tris;
 					const auto vertices = asset->draw.vd.vertices;
 					const auto indices = asset->draw.indices;
-					umbra::tome_model model;
+					const bool is_occluder = is_opaque_h1_material(asset->dpvs.surfaces[surface].material);
 					bool ok = tris.triCount && tris.vertexCount && vertices && indices
 						&& tris.firstVertex <= asset->draw.vertexCount
 						&& tris.vertexCount <= asset->draw.vertexCount - tris.firstVertex
 						&& tris.baseIndex <= asset->draw.indexCount
 						&& tris.triCount * 3u <= asset->draw.indexCount - tris.baseIndex;
+					if (!is_occluder)
+					{
+						float mins[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+						float maxs[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+						if (ok)
+						{
+							for (auto i = 0u; i < tris.triCount * 3u; i++)
+							{
+								const auto index = indices[tris.baseIndex + i];
+								if (index >= tris.vertexCount)
+								{
+									ok = false;
+									break;
+								}
+								const auto* xyz = vertices[tris.firstVertex + index].xyz;
+								if (!finite3(xyz))
+								{
+									ok = false;
+									break;
+								}
+								for (auto axis = 0; axis < 3; axis++)
+								{
+									mins[axis] = std::min(mins[axis], xyz[axis]);
+									maxs[axis] = std::max(maxs[axis], xyz[axis]);
+								}
+							}
+						}
+						if (!ok)
+						{
+							input.objects.push_back({view_box_model, user_id, box_target});
+							continue;
+						}
+						surfaces++;
+						input.objects.push_back({input.add_box_model(mins, maxs), user_id, box_target});
+						continue;
+					}
+
+					umbra::tome_model model;
 					if (ok)
 					{
 						std::vector<int> remap(tris.vertexCount, -1);
@@ -949,12 +990,8 @@ namespace zonetool::h1
 
 					input.models.emplace_back(std::move(model));
 					const auto model_index = static_cast<unsigned int>(input.models.size() - 1);
-					auto flags = static_cast<unsigned int>(umbra::SCENE_OBJECT_TARGET);
-					if (is_opaque_h1_material(asset->dpvs.surfaces[surface].material))
-					{
-						flags |= umbra::SCENE_OBJECT_OCCLUDER;
-						occluders++;
-					}
+					const auto flags = static_cast<unsigned int>(umbra::SCENE_OBJECT_TARGET | umbra::SCENE_OBJECT_OCCLUDER);
+					occluders++;
 					surfaces++;
 					input.objects.push_back({model_index, user_id, flags});
 				}
@@ -2189,6 +2226,47 @@ namespace zonetool::h1
 
 			void dump(GfxWorld* asset)
 			{
+				for (unsigned int i = 0; i < asset->dpvs.smodelCount && asset->dpvs.smodelDrawInsts; i++)
+				{
+					if (const auto* mdl = asset->dpvs.smodelDrawInsts[i].model; mdl && mdl->name)
+					{
+						particle_system::require_model(mdl->name);
+					}
+				}
+				for (unsigned int i = 0; i < asset->surfaceCount && asset->dpvs.surfaces; i++)
+				{
+					if (const auto* mat = asset->dpvs.surfaces[i].material; mat && mat->name)
+					{
+						particle_system::require_material(mat->name);
+					}
+				}
+				for (int i = 0; i < asset->materialMemoryCount && asset->materialMemory; i++)
+				{
+					if (const auto* mat = asset->materialMemory[i].material; mat && mat->name)
+					{
+						particle_system::require_material(mat->name);
+					}
+				}
+				if (asset->sun.spriteMaterial && asset->sun.spriteMaterial->name)
+				{
+					particle_system::require_material(asset->sun.spriteMaterial->name);
+				}
+				if (asset->sun.flareMaterial && asset->sun.flareMaterial->name)
+				{
+					particle_system::require_material(asset->sun.flareMaterial->name);
+				}
+				for (int i = 0; i < asset->skyCount && asset->skies; i++)
+				{
+					if (asset->skies[i].skyImage && asset->skies[i].skyImage->name)
+					{
+						particle_system::require_image(asset->skies[i].skyImage->name);
+					}
+				}
+				if (asset->outdoorImage && asset->outdoorImage->name)
+				{
+					particle_system::require_image(asset->outdoorImage->name);
+				}
+
 				utils::memory::allocator allocator;
 				const auto converted_asset = convert(asset, allocator);
 				zonetool::iw7::gfx_world::dump(converted_asset);

@@ -424,6 +424,8 @@ namespace zonetool::h1
 			const timing::scoped_bucket dump_loop_b(phase_acc, "dump_assets_loop");
 			std::vector<std::size_t> image_indices;
 			std::vector<std::size_t> material_indices;
+			std::vector<std::size_t> comworld_indices;
+			std::vector<std::size_t> gfxworld_indices;
 			std::vector<std::size_t> xmodel_indices;
 			std::vector<std::size_t> xsurf_indices;
 			std::vector<std::size_t> other_indices;
@@ -450,6 +452,16 @@ namespace zonetool::h1
 					if (asset.type == ASSET_TYPE_MATERIAL)
 					{
 						material_indices.push_back(idx);
+						continue;
+					}
+					if (asset.type == ASSET_TYPE_COMWORLD)
+					{
+						comworld_indices.push_back(idx);
+						continue;
+					}
+					if (asset.type == ASSET_TYPE_GFXWORLD)
+					{
+						gfxworld_indices.push_back(idx);
 						continue;
 					}
 					if (asset.type == ASSET_TYPE_XMODEL)
@@ -483,6 +495,36 @@ namespace zonetool::h1
 			};
 
 			run_parallel_type(image_indices, "image", 1);
+
+			for (const auto idx : comworld_indices)
+			{
+				const auto& asset = zone->assets[idx];
+				const timing::scoped_bucket ab(asset_acc, type_to_string(asset.type));
+				dump_zone_asset(asset, converter);
+			}
+
+			std::exception_ptr gfx_exception;
+			std::thread gfx_thread;
+			if (!gfxworld_indices.empty())
+			{
+				gfx_thread = std::thread([&]()
+				{
+					try
+					{
+						for (const auto idx : gfxworld_indices)
+						{
+							const auto& asset = zone->assets[idx];
+							const timing::scoped_bucket ab(asset_acc, type_to_string(asset.type));
+							dump_zone_asset(asset, converter);
+						}
+					}
+					catch (...)
+					{
+						gfx_exception = std::current_exception();
+					}
+				});
+			}
+
 			run_parallel_type(material_indices, "material", 1);
 
 			for (std::size_t pos = 0; pos < other_indices.size(); pos++)
@@ -508,6 +550,15 @@ namespace zonetool::h1
 
 			run_parallel_type(xmodel_indices, "xmodel", 1);
 			run_parallel_type(xsurf_indices, "xmodelsurfs", 4);
+
+			if (gfx_thread.joinable())
+			{
+				gfx_thread.join();
+			}
+			if (gfx_exception)
+			{
+				std::rethrow_exception(gfx_exception);
+			}
 		}
 
 		{

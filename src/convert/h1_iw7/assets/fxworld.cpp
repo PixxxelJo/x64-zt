@@ -2,6 +2,7 @@
 
 #include "../include.hpp"
 #include "fxworld.hpp"
+#include "particle_system.hpp"
 
 #include <iw7/assets/fxworld.hpp>
 
@@ -56,6 +57,14 @@ namespace zonetool::h1
 					COPY_VALUE_CAST(glassSys.defs[i].color);
 					COPY_ASSET(glassSys.defs[i].material);
 					COPY_ASSET(glassSys.defs[i].materialShattered);
+					if (asset->glassSys.defs[i].material && asset->glassSys.defs[i].material->name)
+					{
+						particle_system::require_material(asset->glassSys.defs[i].material->name);
+					}
+					if (asset->glassSys.defs[i].materialShattered && asset->glassSys.defs[i].materialShattered->name)
+					{
+						particle_system::require_material(asset->glassSys.defs[i].materialShattered->name);
+					}
 
 					//if (asset->glassSys.defs[i].physPreset)
 					//{

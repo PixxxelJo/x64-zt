@@ -181,6 +181,13 @@ namespace zonetool::iw7
 			// instance transform from it.
 			std::vector<std::uint8_t> build_model_physics_lod(const mesh_input& input,
 				const std::string& bone_name);
+
+			void build_model_physics_pair(const mesh_input& input,
+				const physics_asset_input& physics_asset,
+				const std::string& lod_bone_name,
+				std::uint32_t lod_contents_or,
+				std::vector<std::uint8_t>& out_asset_blob,
+				std::vector<std::uint8_t>& out_lod_blob);
 		}
 	}
 }

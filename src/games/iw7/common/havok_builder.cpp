@@ -12,6 +12,7 @@
 #include <cstring>
 #include <map>
 #include <functional>
+#include <optional>
 
 // Writes hknpCompressedMeshShape and the other IW7 physics objects into hk_2014.2.5-r1 binary packfiles.
 // Layouts come from IW7's runtime hkClass tables and the shipped .hkx files.
@@ -259,20 +260,24 @@ namespace zonetool::iw7
 
 				vertex_storage selected_vertex_storage()
 				{
-					const auto* env = std::getenv("ZT_HAVOK_VERTEX_STORAGE");
-					if (!env || !env[0] || !std::strcmp(env, "shared"))
+					static const vertex_storage mode = []()
 					{
+						const auto* env = std::getenv("ZT_HAVOK_VERTEX_STORAGE");
+						if (!env || !env[0] || !std::strcmp(env, "shared"))
+						{
+							return vertex_storage::shared;
+						}
+
+						if (!std::strcmp(env, "packed"))
+						{
+							return vertex_storage::packed;
+						}
+
+						ZONETOOL_WARNING("havok: ZT_HAVOK_VERTEX_STORAGE=\"%s\" is invalid; "
+							"using shared vertices", env);
 						return vertex_storage::shared;
-					}
-
-					if (!std::strcmp(env, "packed"))
-					{
-						return vertex_storage::packed;
-					}
-
-					ZONETOOL_WARNING("havok: ZT_HAVOK_VERTEX_STORAGE=\"%s\" is invalid; "
-						"using shared vertices", env);
-					return vertex_storage::shared;
+					}();
+					return mode;
 				}
 
 				// Low nibble of a custom primitive's descriptor word. 2 is the convex form, whose vertex run follows in
@@ -383,10 +388,25 @@ namespace zonetool::iw7
 				}
 
 				// Every vertex goes in as a shared vertex with numPackedVertices 0, as most stock sections do.
-				std::vector<build_section> split_into_sections(const mesh_input& input)
+				std::vector<build_section> split_into_sections(const mesh_input& input, const bool log_details)
 				{
 					std::vector<build_section> sections;
 					build_section current{};
+					std::array<std::int16_t, 512> vert_table{};
+					vert_table.fill(-1);
+
+					const auto hash_vert = [](const float* p) -> std::uint32_t
+					{
+						std::uint32_t x = 0, y = 0, z = 0;
+						std::memcpy(&x, p, 4);
+						std::memcpy(&y, p + 1, 4);
+						std::memcpy(&z, p + 2, 4);
+						std::uint32_t h = x * 0x9E3779B1u;
+						h ^= y * 0x85EBCA77u;
+						h ^= z * 0xC2B2AE3Du;
+						h ^= h >> 16;
+						return h & 511u;
+					};
 
 					const auto flush = [&]
 					{
@@ -395,6 +415,7 @@ namespace zonetool::iw7
 							finalise_section_codec(current);
 							sections.emplace_back(std::move(current));
 							current = {};
+							vert_table.fill(-1);
 						}
 					};
 
@@ -439,10 +460,10 @@ namespace zonetool::iw7
 						for (auto i = 0; i < (quad ? 4 : 3); i++)
 						{
 							auto found = -1;
-							for (auto v = 0u; v < current.verts.size(); v++)
+							auto slot = hash_vert(corners[i]);
+							while (vert_table[slot] >= 0)
 							{
-								// Never weld onto a convex record's slot: it only carries a
-								// placeholder position, and its word is not a vertex index.
+								const auto v = static_cast<unsigned int>(vert_table[slot]);
 								if (current.slot_kinds[v] == slot_kind::vertex &&
 									current.verts[v][0] == corners[i][0] &&
 									current.verts[v][1] == corners[i][1] &&
@@ -451,6 +472,7 @@ namespace zonetool::iw7
 									found = static_cast<int>(v);
 									break;
 								}
+								slot = (slot + 1u) & 511u;
 							}
 
 							if (found < 0)
@@ -460,6 +482,7 @@ namespace zonetool::iw7
 								std::memcpy(v.data(), corners[i], sizeof(float[3]));
 								current.verts.emplace_back(v);
 								current.slot_kinds.emplace_back(slot_kind::vertex);
+								vert_table[slot] = static_cast<std::int16_t>(found);
 							}
 
 							indices[i] = static_cast<std::uint8_t>(found);
@@ -526,7 +549,7 @@ namespace zonetool::iw7
 
 					flush();
 
-					if (degenerate_dropped)
+					if (log_details && degenerate_dropped)
 					{
 						ZONETOOL_INFO("havok: dropped %d degenerate triangle(s); emitting them "
 							"would have produced primitives the runtime reads as custom "
@@ -581,8 +604,25 @@ namespace zonetool::iw7
 				// the mesh.
 				bool loose_bvh_enabled()
 				{
-					const auto* env = std::getenv("ZT_HAVOK_BVH_LOOSE");
-					return env && env[0] == '1';
+					static const bool enabled = []()
+					{
+						const auto* env = std::getenv("ZT_HAVOK_BVH_LOOSE");
+						return env && env[0] == '1';
+					}();
+					return enabled;
+				}
+
+				std::optional<std::uint32_t> world_contents_override()
+				{
+					static const std::optional<std::uint32_t> value = []() -> std::optional<std::uint32_t>
+					{
+						if (const auto* env = std::getenv("ZT_HAVOK_WORLD_CONTENTS"))
+						{
+							return static_cast<std::uint32_t>(std::strtoul(env, nullptr, 16));
+						}
+						return std::nullopt;
+					}();
+					return value;
 				}
 
 				// Largest n in [0,15] with (n*n / 226) * extent <= inset.
@@ -906,173 +946,180 @@ namespace zonetool::iw7
 				return nullptr;
 			}
 
-			std::vector<std::uint8_t> build_mesh_blob(const mesh_input& input,
-				const physics_asset_input* physics_asset, const std::string* xmodel_lod_bone = nullptr,
-				std::vector<shape_tag>* out_tags = nullptr)
+			namespace
 			{
-				if (input.triangles.empty() && input.convexes.empty())
+				struct simd_node
 				{
-					ZONETOOL_ERROR("havok: refusing to build a mesh blob from 0 triangles "
-						"and 0 convexes");
-					return {};
-				}
+					float lo[3][4];
+					float hi[3][4];
+					std::uint32_t data[4];
+				};
 
-				auto sections = split_into_sections(input);
-				if (sections.empty())
+				struct prepared_mesh
 				{
-					ZONETOOL_ERROR("havok: no sections produced");
-					return {};
-				}
+					std::vector<build_section> sections;
+					vertex_storage vertex_format = vertex_storage::shared;
+					float convex_radius = 0.0f;
+					std::size_t input_triangle_count = 0;
+					std::size_t total_customs = 0;
+					std::size_t total_prims = 0;
+					std::size_t total_verts = 0;
+					int num_primitive_keys = 0;
+					int mesh_triangles = 0;
+					int max_key = 0;
+					int bits_per_key = 1;
+					float world_min[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+					float world_max[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+					byte_buffer top_nodes;
+					std::vector<int> leaf_nodes;
+					std::vector<byte_buffer> section_nodes;
+					byte_buffer primitives;
+					byte_buffer packed_vertices;
+					byte_buffer shared_vertices;
+					byte_buffer shared_vertex_index;
+					std::vector<int> section_first_prim;
+					std::vector<int> section_first_packed;
+					std::vector<int> section_first_vert;
+					std::vector<int> section_page;
+					std::vector<simd_node> simd_nodes;
+					std::vector<std::uint32_t> quad_bitfield;
+					int quad_bits = 0;
+					int quad_words = 0;
+					int interior_bits = 0;
+					int interior_words = 0;
+				};
 
-				std::size_t total_customs = 0;
-				for (const auto& section : sections)
+				bool prepare_mesh(const mesh_input& input, const bool log_details, prepared_mesh& out)
 				{
-					total_customs += section.convexes.size();
-				}
-
-				auto vertex_format = selected_vertex_storage();
-				if (vertex_format == vertex_storage::packed && total_customs)
-				{
-					// Convex records and runs live in the shared vertex arrays, which the packed path does not have.
-					ZONETOOL_WARNING("havok: ZT_HAVOK_VERTEX_STORAGE=packed cannot carry %zu "
-						"convex custom primitive(s); using shared vertices for this blob",
-						total_customs);
-					vertex_format = vertex_storage::shared;
-				}
-				ZONETOOL_INFO("havok: vertex storage %s (ZT_HAVOK_VERTEX_STORAGE)",
-					vertex_format == vertex_storage::packed ? "packed" : "shared");
-
-				// primitiveDataRuns.value indexes shapeTagData. A tag is (contents, materialCRC, userData): surfaces
-				// differing in any of the three must not share one.
-				std::vector<std::tuple<int, std::uint32_t, std::uint64_t>> palette;
-
-				for (auto& section : sections)
-				{
-					for (auto i = 0u; i < section.tags.size(); i++)
+					if (input.triangles.empty() && input.convexes.empty())
 					{
-						const auto key = std::make_tuple(section.contents[i],
-							section.material_crcs[i], section.user_data[i]);
-
-						auto it = std::find(palette.begin(), palette.end(), key);
-						if (it == palette.end())
-						{
-							palette.emplace_back(key);
-							it = palette.end() - 1;
-						}
-						section.tags[i] = static_cast<unsigned short>(
-							std::distance(palette.begin(), it));
+						ZONETOOL_ERROR("havok: refusing to build a mesh blob from 0 triangles "
+							"and 0 convexes");
+						return false;
 					}
-				}
 
-				// The palette as the 24-byte records written below. out_tags hands back the same vector, so contents
-				// are masked once.
-				std::vector<shape_tag> tag_records;
-				tag_records.reserve(palette.size());
-				for (const auto& entry : palette)
-				{
-					tag_records.emplace_back(shape_tag{
-						filter_contents(static_cast<std::uint32_t>(std::get<0>(entry))),
-						std::get<1>(entry), std::get<2>(entry)});
-				}
-
-				// A primitive key packs (section, primitive, triangle within primitive). triangleIsInterior has one bit
-				// per key, quadIsFlat one per primitive slot.
-				const auto section_count = static_cast<int>(sections.size());
-
-				// The largest key comes from the widest section, not the last one.
-				auto max_key = 0;
-				for (auto si = 0u; si < sections.size(); si++)
-				{
-					const auto last = static_cast<int>(sections[si].primitives.size()) - 1;
-					const auto key = static_cast<int>(si << KEY_SECTION_SHIFT) | (last << 1) | 1;
-					max_key = std::max(max_key, key);
-				}
-
-				auto bits_per_key = 1;
-				while ((1 << bits_per_key) <= max_key)
-				{
-					bits_per_key++;
-				}
-
-				std::size_t total_prims = 0;
-				std::size_t total_verts = 0;
-				for (const auto& section : sections)
-				{
-					total_prims += section.primitives.size();
-					// Pool vertices this mesh actually emits -- listed vertices plus convex
-					// runs, excluding page padding. Record slots are not vertices.
-					total_verts += section.pool_vertex_count();
-				}
-
-				// A triangle owns one key, a quad two, a convex custom one. mesh_triangles counts triangles only (quads
-				// as two).
-				auto num_primitive_keys = 0;
-				auto mesh_triangles = 0;
-				for (const auto& section : sections)
-				{
-					for (auto pi = 0u; pi < section.primitives.size(); pi++)
+					out.sections = split_into_sections(input, log_details);
+					if (out.sections.empty())
 					{
-						if (section.custom_index[pi] >= 0)
-						{
-							num_primitive_keys += 1;
-							continue;
-						}
-						const auto keys = section.quads[pi] ? 2 : 1;
-						num_primitive_keys += keys;
-						mesh_triangles += keys;
+						ZONETOOL_ERROR("havok: no sections produced");
+						return false;
 					}
-				}
 
-				float world_min[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
-				float world_max[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-				for (const auto& section : sections)
-				{
+					out.convex_radius = input.convex_radius;
+					out.input_triangle_count = input.triangles.size();
+
+					for (const auto& section : out.sections)
+					{
+						out.total_customs += section.convexes.size();
+					}
+
+					out.vertex_format = selected_vertex_storage();
+					if (out.vertex_format == vertex_storage::packed && out.total_customs)
+					{
+						ZONETOOL_WARNING("havok: ZT_HAVOK_VERTEX_STORAGE=packed cannot carry %zu "
+							"convex custom primitive(s); using shared vertices for this blob",
+							out.total_customs);
+						out.vertex_format = vertex_storage::shared;
+					}
+					if (log_details)
+					{
+						ZONETOOL_INFO("havok: vertex storage %s (ZT_HAVOK_VERTEX_STORAGE)",
+							out.vertex_format == vertex_storage::packed ? "packed" : "shared");
+					}
+
+					auto& sections = out.sections;
+					const auto section_count = static_cast<int>(sections.size());
+
+					out.max_key = 0;
+					for (auto si = 0u; si < sections.size(); si++)
+					{
+						const auto last = static_cast<int>(sections[si].primitives.size()) - 1;
+						const auto key = static_cast<int>(si << KEY_SECTION_SHIFT) | (last << 1) | 1;
+						out.max_key = std::max(out.max_key, key);
+					}
+
+					out.bits_per_key = 1;
+					while ((1 << out.bits_per_key) <= out.max_key)
+					{
+						out.bits_per_key++;
+					}
+
+					for (const auto& section : sections)
+					{
+						out.total_prims += section.primitives.size();
+						out.total_verts += section.pool_vertex_count();
+					}
+
+					for (const auto& section : sections)
+					{
+						for (auto pi = 0u; pi < section.primitives.size(); pi++)
+						{
+							if (section.custom_index[pi] >= 0)
+							{
+								out.num_primitive_keys += 1;
+								continue;
+							}
+							const auto keys = section.quads[pi] ? 2 : 1;
+							out.num_primitive_keys += keys;
+							out.mesh_triangles += keys;
+						}
+					}
+
+					for (const auto& section : sections)
+					{
+						for (auto i = 0; i < 3; i++)
+						{
+							out.world_min[i] = std::min(out.world_min[i], section.mins[i]);
+							out.world_max[i] = std::max(out.world_max[i], section.maxs[i]);
+						}
+					}
+
+					aabb world_box{};
 					for (auto i = 0; i < 3; i++)
 					{
-						world_min[i] = std::min(world_min[i], section.mins[i]);
-						world_max[i] = std::max(world_max[i], section.maxs[i]);
+						world_box.lo[i] = out.world_min[i];
+						world_box.hi[i] = out.world_max[i];
 					}
-				}
 
-				aabb world_box{};
-				for (auto i = 0; i < 3; i++)
-				{
-					world_box.lo[i] = world_min[i];
-					world_box.hi[i] = world_max[i];
-				}
-
-				// Per-section boxes drive the top-level tree's quantisation.
-				std::vector<aabb> section_boxes(sections.size());
-				for (auto i = 0u; i < sections.size(); i++)
-				{
-					for (auto c = 0; c < 3; c++)
+					std::vector<aabb> section_boxes(sections.size());
+					for (auto i = 0u; i < sections.size(); i++)
 					{
-						section_boxes[i].lo[c] = sections[i].mins[c];
-						section_boxes[i].hi[c] = sections[i].maxs[c];
-					}
-				}
-
-				byte_buffer top_nodes;
-				std::vector<int> leaf_nodes(sections.size(), 0);
-				emit_preorder_tree_top(top_nodes, 0, section_count, leaf_nodes,
-					section_boxes, world_box);
-
-				std::vector<byte_buffer> section_nodes(sections.size());
-				for (auto i = 0u; i < sections.size(); i++)
-				{
-					const auto& section = sections[i];
-
-					// Per-primitive boxes drive the section tree's quantisation.
-					std::vector<aabb> prim_boxes(section.primitives.size());
-					for (auto p = 0u; p < section.primitives.size(); p++)
-					{
-						prim_boxes[p].reset();
-						// A convex custom's leaf box is the AABB of its vertex run, from the
-						// same source floats the triangle boxes use.
-						if (section.custom_index[p] >= 0)
+						for (auto c = 0; c < 3; c++)
 						{
-							for (const auto& v : section.convexes[section.custom_index[p]])
+							section_boxes[i].lo[c] = sections[i].mins[c];
+							section_boxes[i].hi[c] = sections[i].maxs[c];
+						}
+					}
+
+					out.leaf_nodes.assign(sections.size(), 0);
+					emit_preorder_tree_top(out.top_nodes, 0, section_count, out.leaf_nodes,
+						section_boxes, world_box);
+
+					out.section_nodes.resize(sections.size());
+					for (auto i = 0u; i < sections.size(); i++)
+					{
+						const auto& section = sections[i];
+						std::vector<aabb> prim_boxes(section.primitives.size());
+						for (auto p = 0u; p < section.primitives.size(); p++)
+						{
+							prim_boxes[p].reset();
+							if (section.custom_index[p] >= 0)
 							{
+								for (const auto& v : section.convexes[section.custom_index[p]])
+								{
+									aabb point{};
+									for (auto c = 0; c < 3; c++)
+									{
+										point.lo[c] = v[c];
+										point.hi[c] = v[c];
+									}
+									prim_boxes[p].add(point);
+								}
+								continue;
+							}
+							for (auto k = 0; k < (section.quads[p] ? 4 : 3); k++)
+							{
+								const auto& v = section.verts[section.primitives[p][k]];
 								aabb point{};
 								for (auto c = 0; c < 3; c++)
 								{
@@ -1081,1181 +1128,1158 @@ namespace zonetool::iw7
 								}
 								prim_boxes[p].add(point);
 							}
-							continue;
 						}
-						// Four corners for a quad, three for a triangle -- a quad's fourth
-						// corner is outside the box its first three describe.
-						for (auto k = 0; k < (section.quads[p] ? 4 : 3); k++)
-						{
-							const auto& v = section.verts[section.primitives[p][k]];
-							aabb point{};
-							for (auto c = 0; c < 3; c++)
-							{
-								point.lo[c] = v[c];
-								point.hi[c] = v[c];
-							}
-							prim_boxes[p].add(point);
-						}
+
+						emit_preorder_tree_section(out.section_nodes[i], 0,
+							static_cast<int>(section.primitives.size()),
+							prim_boxes, section_boxes[i]);
 					}
 
-					emit_preorder_tree_section(section_nodes[i], 0,
-						static_cast<int>(section.primitives.size()),
-						prim_boxes, section_boxes[i]);
-				}
+					out.section_first_prim.resize(sections.size());
+					out.section_first_packed.resize(sections.size());
+					out.section_first_vert.resize(sections.size());
+					out.section_page.resize(sections.size());
+					auto quantised_duplicate_runs = 0;
 
-				byte_buffer primitives;
-				byte_buffer packed_vertices;
-				byte_buffer shared_vertices;
-				byte_buffer shared_vertex_index;
-				byte_buffer data_runs;
-				std::vector<int> section_first_prim(sections.size());
-				std::vector<int> section_first_packed(sections.size());
-				std::vector<int> section_first_vert(sections.size());
-				std::vector<int> section_page(sections.size());
-				std::vector<int> section_first_run(sections.size());
-				std::vector<int> section_run_count(sections.size());
-				auto quantised_duplicate_runs = 0;
-
-				for (auto i = 0u; i < sections.size(); i++)
-				{
-					auto& section = sections[i];
-
-					section_first_prim[i] = static_cast<int>(primitives.size() / SIZEOF_PRIMITIVE);
-					for (const auto& prim : section.primitives)
+					for (auto i = 0u; i < sections.size(); i++)
 					{
-						primitives.write(prim.data(), 4);
-					}
+						const auto& section = sections[i];
 
-					if (vertex_format == vertex_storage::packed)
-					{
-						// Packed vertices use the section-local 11/11/10 codec, with no shared-index table or page.
-						section_first_packed[i] =
-							static_cast<int>(packed_vertices.size() / sizeof(std::uint32_t));
-						for (const auto& vertex : section.verts)
+						out.section_first_prim[i] = static_cast<int>(out.primitives.size() / SIZEOF_PRIMITIVE);
+						for (const auto& prim : section.primitives)
 						{
-							packed_vertices.write<std::uint32_t>(
-								pack_vertex(vertex.data(), section.codec_parms));
+							out.primitives.write(prim.data(), 4);
 						}
-						section_first_vert[i] = 0;
-						section_page[i] = 0;
-					}
-					else
-					{
-						// The runtime resolves a shared vertex as sharedVertices[0x10000 * section.page + sharedVerticesIndex[..]],
-						// so a section's vertices and convex runs must sit inside one 65,536-vertex page. The pool is padded up
-						// to the next page when a section would cross one.
-						auto vert_base = shared_vertices.size() / 8;
-						const auto vert_needed = section.pool_vertex_count();
 
-						if (vert_needed > 0
-							&& ((vert_base + vert_needed - 1) >> 16) != (vert_base >> 16))
+						if (out.vertex_format == vertex_storage::packed)
 						{
-							const auto next_page = ((vert_base >> 16) + 1) << 16;
-							while (shared_vertices.size() / 8 < next_page)
+							out.section_first_packed[i] =
+								static_cast<int>(out.packed_vertices.size() / sizeof(std::uint32_t));
+							for (const auto& vertex : section.verts)
 							{
-								shared_vertices.write<std::uint64_t>(0);
+								out.packed_vertices.write<std::uint32_t>(
+									pack_vertex(vertex.data(), section.codec_parms));
 							}
-							vert_base = next_page;
-						}
-
-						section_page[i] = static_cast<int>(vert_base >> 16);
-
-						if (section_page[i] > 0xFF)
-						{
-							ZONETOOL_ERROR("havok: section %u needs vertex page %d, but the page "
-								"field is a uint8 -- the mesh has more than %u shared vertices",
-								i, section_page[i], 0x100u << 16);
-							return {};
-						}
-
-					// firstSharedVertexIndex indexes sharedVerticesIndex, not the vertex pool,
-					// and is packed into 24 bits alongside numPackedVertices.
-						section_first_vert[i] = static_cast<int>(shared_vertex_index.size() / 2);
-
-						if (section_first_vert[i] > 0xFFFFFF)
-						{
-							ZONETOOL_ERROR("havok: sharedVerticesIndex has %d entries, which does "
-								"not fit the section's 24-bit first-index field",
-								section_first_vert[i]);
-							return {};
-						}
-
-						const auto page_base = static_cast<std::size_t>(section_page[i]) << 16;
-
-						// Where each convex run lands: straight after the listed vertices, in
-						// primitive order.
-						const auto listed = section.listed_vertex_count();
-						std::vector<std::size_t> run_start(section.convexes.size());
-						{
-							auto next = vert_base + listed;
-							for (auto c = 0u; c < section.convexes.size(); c++)
-							{
-								run_start[c] = next;
-								next += section.convexes[c].size();
-							}
-						}
-
-						// sharedVerticesIndex in local slot order. Record slots map to the
-						// custom that owns them through the primitive whose indices name them.
-						std::vector<int> slot_custom(section.verts.size(), -1);
-						for (auto p = 0u; p < section.primitives.size(); p++)
-						{
-							const auto custom = section.custom_index[p];
-							if (custom >= 0)
-							{
-								slot_custom[section.primitives[p][0]] = custom;
-								slot_custom[section.primitives[p][0] + 1u] = custom;
-							}
-						}
-
-						auto listed_written = 0u;
-						for (auto v = 0u; v < section.verts.size(); v++)
-						{
-							switch (section.slot_kinds[v])
-							{
-							case slot_kind::vertex:
-								shared_vertices.write<std::uint64_t>(
-									pack_shared_vertex(section.verts[v].data(), world_min, world_max));
-								shared_vertex_index.write<std::uint16_t>(
-									static_cast<std::uint16_t>(vert_base + listed_written - page_base));
-								listed_written++;
-								break;
-							case slot_kind::convex_record:
-								shared_vertex_index.write<std::uint16_t>(static_cast<std::uint16_t>(
-									(section.convexes[slot_custom[v]].size() << 8)
-									| CUSTOM_PRIMITIVE_CONVEX));
-								break;
-							case slot_kind::convex_start:
-								shared_vertex_index.write<std::uint16_t>(static_cast<std::uint16_t>(
-									run_start[slot_custom[v]] - page_base));
-								break;
-							}
-						}
-
-						// Listed vertices are in the pool; now the runs, which nothing in
-						// sharedVerticesIndex lists beyond their record.
-						for (const auto& run : section.convexes)
-						{
-							std::vector<std::uint64_t> packed_run;
-							packed_run.reserve(run.size());
-							for (const auto& vertex : run)
-							{
-								packed_run.emplace_back(
-									pack_shared_vertex(vertex.data(), world_min, world_max));
-								shared_vertices.write<std::uint64_t>(packed_run.back());
-							}
-
-							// Stock runs are distinct points. The input is (convex_rejection), but
-							// quantisation over a very large domain could still merge two.
-							std::sort(packed_run.begin(), packed_run.end());
-							if (std::adjacent_find(packed_run.begin(), packed_run.end())
-								!= packed_run.end())
-							{
-								quantised_duplicate_runs++;
-							}
-						}
-
-						if (shared_vertices.size() / 8 != vert_base + vert_needed)
-						{
-							ZONETOOL_ERROR("havok: section %u wrote %zu pool vertices, expected %zu",
-								i, shared_vertices.size() / 8 - vert_base, vert_needed);
-							return {};
-						}
-					}
-
-					section_first_run[i] = static_cast<int>(data_runs.size() / SIZEOF_DATA_RUN);
-					auto runs = 0;
-					if (physics_asset)
-					{
-						// A physics asset has no shapeTagData and IW7 decodes tags against the map's table, so the tag is 0xFFFF
-						// (none).
-						const std::vector<std::uint16_t> untagged(section.tags.size(), 0xFFFF);
-						emit_data_runs(data_runs, untagged, runs);
-					}
-					else
-					{
-						emit_data_runs(data_runs, section.tags, runs);
-					}
-					section_run_count[i] = runs;
-				}
-
-				if (quantised_duplicate_runs)
-				{
-					ZONETOOL_WARNING("havok: %d convex vertex run(s) have two vertices that "
-						"quantise to the same shared vertex over this tree domain",
-						quantised_duplicate_runs);
-				}
-
-				// simdTree is a mandatory 4-wide BVH over primitives; IW7 raycasts go through it. A node is hkcdFourAabb
-				// (lx, hx, ly, hy, lz, hz) then uint32 data[4]: leaf when (data & 1), with the key or child index in
-				// data >> 1. Node 0 is an inverted sentinel and node 1 the root.
-
-				struct simd_node
-				{
-					float lo[3][4];
-					float hi[3][4];
-					std::uint32_t data[4];
-				};
-
-				struct simd_item
-				{
-					std::uint32_t key;
-					float lo[3];
-					float hi[3];
-				};
-
-				std::vector<simd_item> items;
-				items.reserve(total_prims);
-				for (auto si = 0u; si < sections.size(); si++)
-				{
-					const auto& section = sections[si];
-					for (auto pi = 0u; pi < section.primitives.size(); pi++)
-					{
-						// One leaf per primitive, not per triangle, with the low key bit clear.
-						simd_item item{};
-						item.key = static_cast<std::uint32_t>(
-							(si << KEY_SECTION_SHIFT) | (pi << 1));
-						for (auto c = 0; c < 3; c++)
-						{
-							item.lo[c] = FLT_MAX;
-							item.hi[c] = -FLT_MAX;
-						}
-						const auto grow = [&item](const std::array<float, 3>& v)
-						{
-							for (auto c = 0; c < 3; c++)
-							{
-								item.lo[c] = std::min(item.lo[c], v[c]);
-								item.hi[c] = std::max(item.hi[c], v[c]);
-							}
-						};
-						if (section.custom_index[pi] >= 0)
-						{
-							// One leaf per convex custom, boxed by its vertex run.
-							for (const auto& v : section.convexes[section.custom_index[pi]])
-							{
-								grow(v);
-							}
+							out.section_first_vert[i] = 0;
+							out.section_page[i] = 0;
 						}
 						else
 						{
-							for (auto k = 0; k < (section.quads[pi] ? 4 : 3); k++)
+							auto vert_base = out.shared_vertices.size() / 8;
+							const auto vert_needed = section.pool_vertex_count();
+
+							if (vert_needed > 0
+								&& ((vert_base + vert_needed - 1) >> 16) != (vert_base >> 16))
 							{
-								grow(section.verts[section.primitives[pi][k]]);
+								const auto next_page = ((vert_base >> 16) + 1) << 16;
+								while (out.shared_vertices.size() / 8 < next_page)
+								{
+									out.shared_vertices.write<std::uint64_t>(0);
+								}
+								vert_base = next_page;
+							}
+
+							out.section_page[i] = static_cast<int>(vert_base >> 16);
+
+							if (out.section_page[i] > 0xFF)
+							{
+								ZONETOOL_ERROR("havok: section %u needs vertex page %d, but the page "
+									"field is a uint8 -- the mesh has more than %u shared vertices",
+									i, out.section_page[i], 0x100u << 16);
+								return false;
+							}
+
+							out.section_first_vert[i] = static_cast<int>(out.shared_vertex_index.size() / 2);
+
+							if (out.section_first_vert[i] > 0xFFFFFF)
+							{
+								ZONETOOL_ERROR("havok: sharedVerticesIndex has %d entries, which does "
+									"not fit the section's 24-bit first-index field",
+									out.section_first_vert[i]);
+								return false;
+							}
+
+							const auto page_base = static_cast<std::size_t>(out.section_page[i]) << 16;
+
+							const auto listed = section.listed_vertex_count();
+							std::vector<std::size_t> run_start(section.convexes.size());
+							{
+								auto next = vert_base + listed;
+								for (auto c = 0u; c < section.convexes.size(); c++)
+								{
+									run_start[c] = next;
+									next += section.convexes[c].size();
+								}
+							}
+
+							std::vector<int> slot_custom(section.verts.size(), -1);
+							for (auto p = 0u; p < section.primitives.size(); p++)
+							{
+								const auto custom = section.custom_index[p];
+								if (custom >= 0)
+								{
+									slot_custom[section.primitives[p][0]] = custom;
+									slot_custom[section.primitives[p][0] + 1u] = custom;
+								}
+							}
+
+							auto listed_written = 0u;
+							for (auto v = 0u; v < section.verts.size(); v++)
+							{
+								switch (section.slot_kinds[v])
+								{
+								case slot_kind::vertex:
+									out.shared_vertices.write<std::uint64_t>(
+										pack_shared_vertex(section.verts[v].data(), out.world_min, out.world_max));
+									out.shared_vertex_index.write<std::uint16_t>(
+										static_cast<std::uint16_t>(vert_base + listed_written - page_base));
+									listed_written++;
+									break;
+								case slot_kind::convex_record:
+									out.shared_vertex_index.write<std::uint16_t>(static_cast<std::uint16_t>(
+										(section.convexes[slot_custom[v]].size() << 8)
+										| CUSTOM_PRIMITIVE_CONVEX));
+									break;
+								case slot_kind::convex_start:
+									out.shared_vertex_index.write<std::uint16_t>(static_cast<std::uint16_t>(
+										run_start[slot_custom[v]] - page_base));
+									break;
+								}
+							}
+
+							for (const auto& run : section.convexes)
+							{
+								std::vector<std::uint64_t> packed_run;
+								packed_run.reserve(run.size());
+								for (const auto& vertex : run)
+								{
+									packed_run.emplace_back(
+										pack_shared_vertex(vertex.data(), out.world_min, out.world_max));
+									out.shared_vertices.write<std::uint64_t>(packed_run.back());
+								}
+
+								std::sort(packed_run.begin(), packed_run.end());
+								if (std::adjacent_find(packed_run.begin(), packed_run.end())
+									!= packed_run.end())
+								{
+									quantised_duplicate_runs++;
+								}
+							}
+
+							if (out.shared_vertices.size() / 8 != vert_base + vert_needed)
+							{
+								ZONETOOL_ERROR("havok: section %u wrote %zu pool vertices, expected %zu",
+									i, out.shared_vertices.size() / 8 - vert_base, vert_needed);
+								return false;
 							}
 						}
-						items.emplace_back(item);
 					}
-				}
 
-				std::vector<simd_node> simd_nodes;
-				simd_nodes.reserve(items.size());
-
-				const auto clear_node = [](simd_node& node)
-				{
-					for (auto c = 0; c < 3; c++)
+					if (quantised_duplicate_runs)
 					{
-						for (auto s = 0; s < 4; s++)
-						{
-							node.lo[c][s] = FLT_MAX;
-							node.hi[c][s] = -FLT_MAX;
-						}
+						ZONETOOL_WARNING("havok: %d convex vertex run(s) have two vertices that "
+							"quantise to the same shared vertex over this tree domain",
+							quantised_duplicate_runs);
 					}
-					node.data[0] = node.data[1] = node.data[2] = node.data[3] = 0;
-				};
 
-				simd_nodes.emplace_back();
-				clear_node(simd_nodes.back()); // node 0: sentinel
-
-				// Recursive 4-way split on the longest axis. Returns the node index.
-				const std::function<int(std::vector<simd_item>&)> build_simd =
-					[&](std::vector<simd_item>& group) -> int
-				{
-					const auto self = static_cast<int>(simd_nodes.size());
-					simd_nodes.emplace_back();
-					clear_node(simd_nodes.back());
-
-					const auto set_slot = [&](const int slot, const float* lo, const float* hi,
-						const std::uint32_t data)
+					struct simd_item
 					{
-						auto& node = simd_nodes[self];
-						for (auto c = 0; c < 3; c++)
-						{
-							node.lo[c][slot] = lo[c];
-							node.hi[c][slot] = hi[c];
-						}
-						node.data[slot] = data;
+						std::uint32_t key;
+						float lo[3];
+						float hi[3];
 					};
 
-					if (group.size() <= 4)
+					std::vector<simd_item> items;
+					items.reserve(out.total_prims);
+					for (auto si = 0u; si < sections.size(); si++)
 					{
-						for (auto i = 0u; i < group.size(); i++)
+						const auto& section = sections[si];
+						for (auto pi = 0u; pi < section.primitives.size(); pi++)
 						{
-							set_slot(static_cast<int>(i), group[i].lo, group[i].hi,
-								(group[i].key << 1) | 1);
-						}
-						return self;
-					}
-
-					float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
-					float hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-					for (const auto& item : group)
-					{
-						for (auto c = 0; c < 3; c++)
-						{
-							lo[c] = std::min(lo[c], item.lo[c]);
-							hi[c] = std::max(hi[c], item.hi[c]);
-						}
-					}
-
-					auto axis = 0;
-					for (auto c = 1; c < 3; c++)
-					{
-						if ((hi[c] - lo[c]) > (hi[axis] - lo[axis]))
-						{
-							axis = c;
-						}
-					}
-
-					std::sort(group.begin(), group.end(),
-						[axis](const simd_item& a, const simd_item& b)
-						{
-							return (a.lo[axis] + a.hi[axis]) < (b.lo[axis] + b.hi[axis]);
-						});
-
-					const auto total = group.size();
-					for (auto slot = 0; slot < 4; slot++)
-					{
-						const auto begin = total * slot / 4;
-						const auto end = total * (slot + 1) / 4;
-						if (begin >= end)
-						{
-							continue;
-						}
-
-						std::vector<simd_item> sub(group.begin() + begin, group.begin() + end);
-
-						float slo[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
-						float shi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-						for (const auto& item : sub)
-						{
+							simd_item item{};
+							item.key = static_cast<std::uint32_t>(
+								(si << KEY_SECTION_SHIFT) | (pi << 1));
 							for (auto c = 0; c < 3; c++)
 							{
-								slo[c] = std::min(slo[c], item.lo[c]);
-								shi[c] = std::max(shi[c], item.hi[c]);
+								item.lo[c] = FLT_MAX;
+								item.hi[c] = -FLT_MAX;
 							}
-						}
-
-						if (sub.size() == 1)
-						{
-							set_slot(slot, slo, shi, (sub[0].key << 1) | 1);
-						}
-						else
-						{
-							const auto child = build_simd(sub);
-							set_slot(slot, slo, shi, static_cast<std::uint32_t>(child) << 1);
-						}
-					}
-
-					return self;
-				};
-
-				build_simd(items); // becomes node 1
-
-				byte_buffer buf;
-
-				struct pending_fixup
-				{
-					std::size_t src;
-					std::size_t dst;
-				};
-				std::vector<pending_fixup> local_fixups;
-				std::vector<std::array<int, 3>> global_fixups;
-				std::vector<std::pair<std::size_t, int>> virtual_fixups;
-
-				const auto align16 = [&] { buf.align(16, 0); };
-
-				// The mesh is reached through one of two containers. Slots that must end up
-				// pointing at the shape are collected here so the mesh emitter below can patch
-				// them without caring which container it is inside.
-				std::vector<std::size_t> shape_ptr_slots;
-				std::size_t shape_list_offset = 0;
-
-				// Class indices for the virtual fixup table, in the order the name table below
-				// writes them.
-				const int class_shape = physics_asset ? 2 : 1;
-				const int class_shape_data = physics_asset ? 3 : 2;
-
-				// Reported at the end; only the shape-list container actually writes them.
-				const auto tag_count = static_cast<int>(palette.size());
-				// shapeContents becomes the body's collisionFilterInfo, and a query filters on the body before any
-				// surface tag. It has to be a superset of the tags inside it, so their contents are OR-ed in
-				// (ZT_HAVOK_WORLD_CONTENTS overrides).
-				auto world_contents = WORLD_SHAPE_CONTENTS;
-				for (const auto& tag : tag_records)
-				{
-					world_contents |= tag.collision_filter;
-				}
-
-				if (const auto* env = std::getenv("ZT_HAVOK_WORLD_CONTENTS"))
-				{
-					world_contents = static_cast<std::uint32_t>(std::strtoul(env, nullptr, 16));
-					ZONETOOL_INFO("havok: world shape contents overridden to 0x%08X",
-						world_contents);
-				}
-
-				if (!physics_asset && !xmodel_lod_bone)
-				{
-					// --- HavokPhysicsShapeList (152 bytes) ---
-					// Assigns the outer shape_list_offset, which the virtual fixup below reads.
-					shape_list_offset = buf.size();
-
-					const std::array<int, 10> member_counts = {
-						1, 1, 1, 1, 1, 2, 0, tag_count, 1, 1
-					};
-
-					std::array<std::size_t, 10> member_field{};
-					for (auto i = 0; i < 6; i++)
-					{
-						member_field[i] = buf.size();
-						write_hk_array_header(buf, member_counts[i]);
-					}
-					// numWorldGeoShapes is 0 in every shipped blob.
-					buf.write<std::int32_t>(0); // numWorldGeoShapes
-					buf.reserve(4); // pad to +104
-					for (auto i = 7; i < 10; i++)
-					{
-						member_field[i] = buf.size();
-						write_hk_array_header(buf, member_counts[i]);
-					}
-
-					if (buf.size() - shape_list_offset != 152)
-					{
-						ZONETOOL_ERROR("havok: HavokPhysicsShapeList is %zu bytes, expected 152",
-							buf.size() - shape_list_offset);
-						return {};
-					}
-
-					align16();
-
-					const auto record_array = [&](const int index, const std::size_t payload)
-					{
-						local_fixups.push_back({member_field[index], payload});
-					};
-
-					const auto shapes_payload = buf.size();
-					record_array(0, shapes_payload);
-					const auto shape_ptr_slot = buf.reserve(8);
-					align16();
-
-					record_array(1, buf.size());
-					buf.write<std::int32_t>(0);
-					align16();
-
-					// shapeNames is an hkStringPtr: a pointer to the string bytes.
-					record_array(2, buf.size());
-					const auto name_ptr_slot = buf.reserve(8);
-					align16();
-					const auto name_payload = buf.size();
-					const char* world_name = "World Entity 0";
-					buf.write(world_name, std::strlen(world_name) + 1);
-					align16();
-					local_fixups.push_back({name_ptr_slot, name_payload});
-
-					record_array(3, buf.size());
-					// What vertCounts counts in stock is not known. This writes the vertices the mesh emits, page padding
-					// excluded.
-					buf.write<std::int32_t>(static_cast<std::int32_t>(total_verts));
-					align16();
-					// Triangle count (quads as two), without convex customs, which convexCounts carries.
-					record_array(4, buf.size());
-					buf.write<std::int32_t>(static_cast<std::int32_t>(mesh_triangles));
-					align16();
-
-					// minMaxes: two hkVector4f, min then max.
-					record_array(5, buf.size());
-					for (auto i = 0; i < 3; i++) buf.write<float>(world_min[i]);
-					buf.write<float>(0.0f);
-					for (auto i = 0; i < 3; i++) buf.write<float>(world_max[i]);
-					buf.write<float>(0.0f);
-					align16();
-
-					record_array(7, buf.size());
-					for (auto i = 0u; i < palette.size(); i++)
-					{
-						// materialId is 0xFFFF in every shipped entry: materialCRC identifies the material. collisionFilterInfo
-						// is the CoD contents mask. userData holds the surface flags in the low 32 bits, a 1-based glass piece
-						// index in bits 32..39 and the brush basis in bit 48; without that bit the player's cast takes the
-						// non-brush path and passes through walls.
-						buf.write<std::uint32_t>(tag_records[i].collision_filter);
-						buf.write<std::uint32_t>(tag_records[i].material_crc);
-						buf.write<std::uint16_t>(0xFFFF); // materialId -- "none"
-						buf.reserve(6); // pad, userData is at +16
-						buf.write<std::uint64_t>(tag_records[i].user_data);
-					}
-					align16();
-
-					// The world shape's contents is a fixed value in stock, not the OR of the map's surfaces: an OR of
-					// IW3/IW5 contents lacks bits the player query filters on.
-
-					record_array(8, buf.size());
-					buf.write<std::uint32_t>(world_contents);
-					align16();
-					record_array(9, buf.size());
-					// Number of convex custom primitives emitted, not the mesh's numConvexShapes member.
-					buf.write<std::int32_t>(static_cast<std::int32_t>(total_customs));
-					align16();
-					shape_ptr_slots.push_back(shape_ptr_slot);
-				}
-				else if (xmodel_lod_bone)
-				{
-					// --- HavokPhysicsXModelLOD (48 bytes) ---
-					// shapes at +0, bodyNames at +16, shapeTagData (8 bytes each) at +32. One shape on one bone. The tag
-					// table is the mesh's own palette in data run order; the loader registers it and the codec decodes
-					// tags against it.
-					virtual_fixups.emplace_back(static_cast<std::size_t>(0), 0);
-					const auto shapes_field = buf.size();
-					write_hk_array_header(buf, 1);
-					const auto names_field = buf.size();
-					write_hk_array_header(buf, 1);
-					const auto tag_data_field = buf.size();
-					write_hk_array_header(buf, static_cast<int>(palette.size()));
-
-					const auto shape_ptr_slot = buf.size();
-					local_fixups.push_back({shapes_field, shape_ptr_slot});
-					buf.reserve(8);
-					align16();
-
-					const auto name_ptr_slot = buf.size();
-					local_fixups.push_back({names_field, name_ptr_slot});
-					buf.reserve(8);
-					const auto name_offset = buf.size();
-					local_fixups.push_back({name_ptr_slot, name_offset});
-					buf.write(xmodel_lod_bone->c_str(), xmodel_lod_bone->size() + 1);
-					align16();
-
-					local_fixups.push_back({tag_data_field, buf.size()});
-					for (const auto& entry : palette)
-					{
-						// XModelCollisionTagData: surfaceFlags, then collisionFilterInfo.
-						// From the unfiltered palette rather than tag_records, because LOD
-						// tables keep one contents bit (0x20000000) world tables strip.
-						buf.write<std::uint32_t>(static_cast<std::uint32_t>(std::get<2>(entry)));
-						buf.write<std::uint32_t>(filter_lod_contents(
-							static_cast<std::uint32_t>(std::get<0>(entry))));
-					}
-					align16();
-					shape_ptr_slots.push_back(shape_ptr_slot);
-				}
-				else
-				{
-					// --- HavokPhysicsAsset (144) ---
-					// Same wrapper build_physics_asset writes; only the shape differs.
-					virtual_fixups.emplace_back(static_cast<std::size_t>(0), 0);
-					buf.reserve(8); // isRagdoll + pad
-					const auto system_data_slot = buf.reserve(8);
-
-					std::array<std::size_t, 8> lookup_field{};
-					const int lookup_count[8] = {1, 1, 0, 1, 1, 1, 0, 1};
-					for (auto i = 0; i < 8; i++)
-					{
-						lookup_field[i] = buf.size();
-						write_hk_array_header(buf, lookup_count[i]);
-					}
-					if (buf.size() != 144)
-					{
-						ZONETOOL_ERROR("havok: HavokPhysicsAsset is %zu bytes, expected 144",
-							buf.size());
-						return {};
-					}
-
-					const std::uint32_t lookup_value[8] = {
-						physics_asset->body_quality_crc, physics_asset->material_crc,
-						0, 0, 0, 0, 0, 0
-					};
-					for (auto i = 0; i < 8; i++)
-					{
-						if (!lookup_count[i]) continue;
-						local_fixups.push_back({lookup_field[i], buf.size()});
-						buf.write<std::uint32_t>(lookup_value[i]);
-						align16();
-					}
-
-					// --- hknpPhysicsSystemData (120) ---
-					const auto system_data_offset = buf.size();
-					global_fixups.push_back({static_cast<int>(system_data_slot), 2,
-						static_cast<int>(system_data_offset)});
-					virtual_fixups.emplace_back(system_data_offset, 1);
-
-					buf.reserve(16); // hkReferencedObject
-					write_hk_array_header(buf, 0); // materials
-					write_hk_array_header(buf, 0); // motionProperties
-					write_hk_array_header(buf, 0); // motionCinfos
-					const auto body_cinfos_field = buf.size();
-					write_hk_array_header(buf, 1); // bodyCinfos
-					write_hk_array_header(buf, 0); // constraintCinfos
-					const auto referenced_field = buf.size();
-					write_hk_array_header(buf, 1); // referencedObjects
-					const auto system_name_slot = buf.reserve(8);
-					if (buf.size() - system_data_offset != 120)
-					{
-						ZONETOOL_ERROR("havok: hknpPhysicsSystemData is %zu bytes, expected 120",
-							buf.size() - system_data_offset);
-						return {};
-					}
-					align16();
-
-					// --- hknpBodyCinfo (160) ---
-					const auto body_offset = buf.size();
-					local_fixups.push_back({body_cinfos_field, body_offset});
-					const auto body_shape_slot = buf.reserve(8);
-					buf.write<std::int32_t>(0);            // flags
-					buf.write<std::uint32_t>(physics_asset->body_contents); // collisionFilterInfo
-					buf.write<std::uint16_t>(0xFFFF);      // materialId
-					buf.write<std::uint8_t>(0xFF);         // qualityId
-					buf.reserve(5);
-					buf.write<std::uint64_t>(0);           // userData
-					const auto body_name_slot = buf.reserve(8);
-					buf.write<std::uint8_t>(0);            // motionType -- static
-					buf.reserve(7);
-					for (auto i = 0; i < 2; i++)
-					{
-						buf.write<float>(0.0f); buf.write<float>(0.0f);
-						buf.write<float>(0.0f); buf.write<float>(1.0f);
-					}
-					buf.reserve(32);
-					buf.write<float>(-1.0f);
-					buf.reserve(12);
-					buf.write<std::uint16_t>(0xFFFF);
-					buf.write<std::uint16_t>(0x0000);
-					buf.write<std::uint32_t>(0x7FFFFFFFu);
-					buf.write<std::uint32_t>(0x7FFFFFFFu);
-					buf.write<std::uint32_t>(0);
-					buf.reserve(16);
-					if (buf.size() - body_offset != 160)
-					{
-						ZONETOOL_ERROR("havok: hknpBodyCinfo is %zu bytes, expected 160",
-							buf.size() - body_offset);
-						return {};
-					}
-
-					local_fixups.push_back({body_name_slot, buf.size()});
-					buf.write(physics_asset->body_name.c_str(),
-						physics_asset->body_name.size() + 1);
-					align16();
-
-					local_fixups.push_back({referenced_field, buf.size()});
-					const auto referenced_slot = buf.reserve(8);
-					align16();
-
-					local_fixups.push_back({system_name_slot, buf.size()});
-					const char* system_name = "Default Physics System Data";
-					buf.write(system_name, std::strlen(system_name) + 1);
-					align16();
-
-					// Both the body and the referencedObjects entry point at the mesh.
-					shape_ptr_slots.push_back(body_shape_slot);
-					shape_ptr_slots.push_back(referenced_slot);
-				}
-
-				// --- hknpCompressedMeshShape (160 bytes) ---
-				const auto shape_offset = buf.size();
-				if (!physics_asset && !xmodel_lod_bone)
-				{
-					virtual_fixups.emplace_back(shape_list_offset, 0);
-				}
-				virtual_fixups.emplace_back(shape_offset, class_shape);
-
-				for (const auto slot : shape_ptr_slots)
-				{
-					global_fixups.push_back({static_cast<int>(slot), 2,
-						static_cast<int>(shape_offset)});
-				}
-
-				buf.reserve(16); // hkReferencedObject
-				buf.write<std::uint16_t>(4); // flags
-				buf.write<std::uint8_t>(static_cast<std::uint8_t>(bits_per_key)); // numShapeKeyBits
-				buf.write<std::uint8_t>(2); // dispatchType
-				buf.write<float>(input.convex_radius);
-				buf.write<std::uint64_t>(0); // userData
-				buf.reserve(8); // properties*
-				// hknpShape's objectSize is 48 but its last reflected member ends at +40;
-				// the tail padding is part of the object and has to be written.
-				buf.reserve(8);
-				buf.write<std::uint32_t>(0xFFFFFFFF); // edgeWeldingMap.secondaryKeyMask
-				buf.write<std::uint32_t>(0); // edgeWeldingMap.sencondaryKeyBits
-				write_hk_array_header(buf, 0); // edgeWeldingMap.primaryKeyToIndex
-				write_hk_array_header(buf, 0); // edgeWeldingMap.valueAndSecondaryKeys
-				buf.write<std::uint32_t>(0xFFFFFFFF); // shapeTagCodecInfo
-				buf.reserve(4); // pad to +96
-				const auto shape_data_slot = buf.reserve(8); // data*
-
-				// Both bitfields are addressed by primitive key, so they have to span the
-				// whole key space rather than just the primitive count -- shipped files use
-				// numBits == maxKey + 1 for triangleIsInterior and half that for quadIsFlat.
-				const auto interior_bits = max_key + 1;
-				const auto quad_bits = interior_bits / 2;
-				const auto interior_words = (interior_bits + 31) / 32;
-				const auto quad_words = (quad_bits + 31) / 32;
-
-				const auto quad_field = buf.size();
-				write_hk_array_header(buf, quad_words);
-				buf.write<std::int32_t>(quad_bits);
-				buf.reserve(4);
-				const auto interior_field = buf.size();
-				write_hk_array_header(buf, interior_words);
-				buf.write<std::int32_t>(interior_bits);
-				buf.reserve(4);
-				buf.write<std::int32_t>(0); // numTriangles    (SERIALIZE_IGNORED)
-				buf.write<std::int32_t>(0); // numConvexShapes (SERIALIZE_IGNORED)
-
-				if (buf.size() - shape_offset != SIZEOF_COMPRESSED_MESH_SHAPE)
-				{
-					ZONETOOL_ERROR("havok: hknpCompressedMeshShape is %zu bytes, expected %d",
-						buf.size() - shape_offset, SIZEOF_COMPRESSED_MESH_SHAPE);
-					return {};
-				}
-				align16();
-
-				// quadIsFlat (indexed by key >> 1) means the fourth corner lies on the plane of the first three. Judged
-				// on the decoded positions, because quantisation bends a planar face.
-				std::vector<std::uint32_t> quad_bitfield(quad_words, 0);
-				for (auto si = 0u; si < sections.size(); si++)
-				{
-					const auto& section = sections[si];
-					for (auto pi = 0u; pi < section.primitives.size(); pi++)
-					{
-						if (!section.quads[pi])
-						{
-							continue;
-						}
-
-						float corner[4][3];
-						for (auto k = 0; k < 4; k++)
-						{
-							const auto& v = section.verts[section.primitives[pi][k]];
-							if (vertex_format == vertex_storage::packed)
+							const auto grow = [&item](const std::array<float, 3>& v)
 							{
-								unpack_vertex(pack_vertex(v.data(), section.codec_parms),
-									section.codec_parms, corner[k]);
+								for (auto c = 0; c < 3; c++)
+								{
+									item.lo[c] = std::min(item.lo[c], v[c]);
+									item.hi[c] = std::max(item.hi[c], v[c]);
+								}
+							};
+							if (section.custom_index[pi] >= 0)
+							{
+								for (const auto& v : section.convexes[section.custom_index[pi]])
+								{
+									grow(v);
+								}
 							}
 							else
 							{
-								unpack_shared_vertex(
-									pack_shared_vertex(v.data(), world_min, world_max),
-									world_min, world_max, corner[k]);
+								for (auto k = 0; k < (section.quads[pi] ? 4 : 3); k++)
+								{
+									grow(section.verts[section.primitives[pi][k]]);
+								}
+							}
+							items.emplace_back(item);
+						}
+					}
+
+					out.simd_nodes.reserve(items.size() + 1);
+					const auto clear_node = [](simd_node& node)
+					{
+						for (auto c = 0; c < 3; c++)
+						{
+							for (auto s = 0; s < 4; s++)
+							{
+								node.lo[c][s] = FLT_MAX;
+								node.hi[c][s] = -FLT_MAX;
+							}
+						}
+						node.data[0] = node.data[1] = node.data[2] = node.data[3] = 0;
+					};
+
+					out.simd_nodes.emplace_back();
+					clear_node(out.simd_nodes.back());
+
+					const auto build_simd = [&](auto& self_fn, simd_item* begin, simd_item* end) -> int
+					{
+						const auto self = static_cast<int>(out.simd_nodes.size());
+						out.simd_nodes.emplace_back();
+						clear_node(out.simd_nodes.back());
+
+						const auto set_slot = [&](const int slot, const float* lo, const float* hi,
+							const std::uint32_t data)
+						{
+							auto& node = out.simd_nodes[self];
+							for (auto c = 0; c < 3; c++)
+							{
+								node.lo[c][slot] = lo[c];
+								node.hi[c][slot] = hi[c];
+							}
+							node.data[slot] = data;
+						};
+
+						const auto total = static_cast<std::size_t>(end - begin);
+						if (total <= 4)
+						{
+							for (auto i = 0u; i < total; i++)
+							{
+								set_slot(static_cast<int>(i), begin[i].lo, begin[i].hi,
+									(begin[i].key << 1) | 1);
+							}
+							return self;
+						}
+
+						float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+						float hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+						for (const auto* it = begin; it < end; ++it)
+						{
+							for (auto c = 0; c < 3; c++)
+							{
+								lo[c] = std::min(lo[c], it->lo[c]);
+								hi[c] = std::max(hi[c], it->hi[c]);
 							}
 						}
 
-						float e1[3], e2[3], n[3];
-						for (auto c = 0; c < 3; c++)
+						auto axis = 0;
+						for (auto c = 1; c < 3; c++)
 						{
-							e1[c] = corner[1][c] - corner[0][c];
-							e2[c] = corner[2][c] - corner[0][c];
-						}
-						n[0] = e1[1] * e2[2] - e1[2] * e2[1];
-						n[1] = e1[2] * e2[0] - e1[0] * e2[2];
-						n[2] = e1[0] * e2[1] - e1[1] * e2[0];
-
-						const auto length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-						if (length < 1e-12f)
-						{
-							continue;
+							if ((hi[c] - lo[c]) > (hi[axis] - lo[axis]))
+							{
+								axis = c;
+							}
 						}
 
-						auto deviation = 0.0f;
-						for (auto c = 0; c < 3; c++)
+						const auto cmp = [axis](const simd_item& a, const simd_item& b)
 						{
-							deviation += (corner[3][c] - corner[0][c]) * n[c] / length;
+							return (a.lo[axis] + a.hi[axis]) < (b.lo[axis] + b.hi[axis]);
+						};
+
+						const auto q1 = total / 4;
+						const auto q2 = total * 2 / 4;
+						const auto q3 = total * 3 / 4;
+						std::nth_element(begin, begin + q2, end, cmp);
+						if (q1 > 0 && q1 < q2)
+						{
+							std::nth_element(begin, begin + q1, begin + q2, cmp);
+						}
+						if (q3 > q2 && q3 < total)
+						{
+							std::nth_element(begin + q2, begin + q3, end, cmp);
 						}
 
-						// Stock's flat quads deviate by exactly zero; allow only the last bits
-						// of float error on top of that.
-						if (std::fabs(deviation) > 1e-5f)
+						const std::size_t splits[5] = {0, q1, q2, q3, total};
+						for (auto slot = 0; slot < 4; slot++)
 						{
-							continue;
+							const auto s_begin = splits[slot];
+							const auto s_end = splits[slot + 1];
+							if (s_begin >= s_end)
+							{
+								continue;
+							}
+
+							float slo[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+							float shi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+							for (const auto* it = begin + s_begin; it < begin + s_end; ++it)
+							{
+								for (auto c = 0; c < 3; c++)
+								{
+									slo[c] = std::min(slo[c], it->lo[c]);
+									shi[c] = std::max(shi[c], it->hi[c]);
+								}
+							}
+
+							if (s_end - s_begin == 1)
+							{
+								set_slot(slot, slo, shi, (begin[s_begin].key << 1) | 1);
+							}
+							else
+							{
+								const auto child = self_fn(self_fn, begin + s_begin, begin + s_end);
+								set_slot(slot, slo, shi, static_cast<std::uint32_t>(child) << 1);
+							}
 						}
 
-						const auto bit = static_cast<std::size_t>(
-							((si << KEY_SECTION_SHIFT) | (pi << 1)) >> 1);
-						if (bit / 32 < quad_bitfield.size())
+						return self;
+					};
+
+					build_simd(build_simd, items.data(), items.data() + items.size());
+
+					out.interior_bits = out.max_key + 1;
+					out.quad_bits = out.interior_bits / 2;
+					out.interior_words = (out.interior_bits + 31) / 32;
+					out.quad_words = (out.quad_bits + 31) / 32;
+
+					out.quad_bitfield.assign(out.quad_words, 0);
+					for (auto si = 0u; si < sections.size(); si++)
+					{
+						const auto& section = sections[si];
+						for (auto pi = 0u; pi < section.primitives.size(); pi++)
 						{
-							quad_bitfield[bit / 32] |= 1u << (bit % 32);
+							if (!section.quads[pi])
+							{
+								continue;
+							}
+
+							float corner[4][3];
+							for (auto k = 0; k < 4; k++)
+							{
+								const auto& v = section.verts[section.primitives[pi][k]];
+								if (out.vertex_format == vertex_storage::packed)
+								{
+									unpack_vertex(pack_vertex(v.data(), section.codec_parms),
+										section.codec_parms, corner[k]);
+								}
+								else
+								{
+									unpack_shared_vertex(
+										pack_shared_vertex(v.data(), out.world_min, out.world_max),
+										out.world_min, out.world_max, corner[k]);
+								}
+							}
+
+							float e1[3], e2[3], n[3];
+							for (auto c = 0; c < 3; c++)
+							{
+								e1[c] = corner[1][c] - corner[0][c];
+								e2[c] = corner[2][c] - corner[0][c];
+							}
+							n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+							n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+							n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+
+							const auto length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+							if (length < 1e-12f)
+							{
+								continue;
+							}
+
+							auto deviation = 0.0f;
+							for (auto c = 0; c < 3; c++)
+							{
+								deviation += (corner[3][c] - corner[0][c]) * n[c] / length;
+							}
+
+							if (std::fabs(deviation) > 1e-5f)
+							{
+								continue;
+							}
+
+							const auto bit = static_cast<std::size_t>(
+								((si << KEY_SECTION_SHIFT) | (pi << 1)) >> 1);
+							if (bit / 32 < out.quad_bitfield.size())
+							{
+								out.quad_bitfield[bit / 32] |= 1u << (bit % 32);
+							}
 						}
 					}
+
+					return true;
 				}
 
-				local_fixups.push_back({quad_field, buf.size()});
-				for (const auto word : quad_bitfield)
+				std::vector<std::uint8_t> emit_mesh_blob(const prepared_mesh& prepared,
+					const physics_asset_input* physics_asset, const std::string* xmodel_lod_bone,
+					const std::uint32_t contents_or, std::vector<shape_tag>* out_tags)
 				{
-					buf.write<std::uint32_t>(word);
-				}
-				align16();
-				local_fixups.push_back({interior_field, buf.size()});
-				buf.fill(static_cast<std::size_t>(interior_words) * 4, 0);
-				align16();
+					const auto& sections = prepared.sections;
+					const auto section_count = static_cast<int>(sections.size());
+					const bool log_details = !physics_asset && !xmodel_lod_bone;
 
-				// --- hknpCompressedMeshShapeData (256 bytes) ---
-				const auto data_offset = buf.size();
-				virtual_fixups.emplace_back(data_offset, class_shape_data);
-				global_fixups.push_back({static_cast<int>(shape_data_slot), 2,
-					static_cast<int>(data_offset)});
+					std::vector<std::tuple<int, std::uint32_t, std::uint64_t>> palette;
+					std::vector<std::vector<std::uint16_t>> section_tags(sections.size());
 
-				buf.reserve(16); // hkReferencedObject
-				const auto tree_offset = buf.size();
-
-				const auto tree_nodes_field = buf.size();
-				write_hk_array_header(buf, static_cast<int>(top_nodes.size() / SIZEOF_NODE_TOP));
-				for (auto i = 0; i < 3; i++) buf.write<float>(world_min[i]);
-				buf.write<float>(0.0f);
-				for (auto i = 0; i < 3; i++) buf.write<float>(world_max[i]);
-				buf.write<float>(0.0f);
-				buf.write<std::int32_t>(num_primitive_keys);
-				buf.write<std::int32_t>(bits_per_key);
-				buf.write<std::uint32_t>(static_cast<std::uint32_t>(max_key));
-				buf.reserve(4);
-				const auto tree_sections_field = buf.size();
-				write_hk_array_header(buf, section_count);
-				const auto tree_primitives_field = buf.size();
-				write_hk_array_header(buf, static_cast<int>(total_prims));
-				const auto tree_svi_field = buf.size();
-				write_hk_array_header(buf, static_cast<int>(shared_vertex_index.size() / 2));
-				const auto tree_packed_field = buf.size();
-				write_hk_array_header(buf, static_cast<int>(packed_vertices.size() / 4));
-				const auto tree_shared_field = buf.size();
-				write_hk_array_header(buf, static_cast<int>(shared_vertices.size() / 8));
-				const auto tree_runs_field = buf.size();
-				write_hk_array_header(buf, static_cast<int>(data_runs.size() / SIZEOF_DATA_RUN));
-
-				if (buf.size() - tree_offset != SIZEOF_MESH_TREE)
-				{
-					ZONETOOL_ERROR("havok: mesh tree is %zu bytes, expected %d",
-						buf.size() - tree_offset, SIZEOF_MESH_TREE);
-					return {};
-				}
-
-				// simdTree (24) then connectivity (48). Connectivity stays empty -- every
-				// shipped world blob has it empty too.
-				buf.reserve(8); // hkBaseObject
-				const auto simd_field = buf.size();
-				write_hk_array_header(buf, static_cast<int>(simd_nodes.size()));
-				write_hk_array_header(buf, 0); // connectivity.headers
-				write_hk_array_header(buf, 0); // connectivity.localLinks
-				write_hk_array_header(buf, 0); // connectivity.globalLinks
-				// connectivity ends at +248; objectSize is 256.
-				buf.reserve(8);
-
-				if (buf.size() - data_offset != SIZEOF_COMPRESSED_MESH_SHAPE_DATA)
-				{
-					ZONETOOL_ERROR("havok: hknpCompressedMeshShapeData is %zu bytes, expected %d",
-						buf.size() - data_offset, SIZEOF_COMPRESSED_MESH_SHAPE_DATA);
-					return {};
-				}
-				align16();
-
-				// --- simd tree payload ---
-				local_fixups.push_back({simd_field, buf.size()});
-				for (const auto& node : simd_nodes)
-				{
-					// hkcdFourAabb is SoA: lx, hx, ly, hy, lz, hz.
-					for (auto c = 0; c < 3; c++)
+					for (auto si = 0u; si < sections.size(); si++)
 					{
-						buf.write(node.lo[c], sizeof(node.lo[c]));
-						buf.write(node.hi[c], sizeof(node.hi[c]));
-					}
-					buf.write(node.data, sizeof(node.data));
-				}
-				align16();
-
-				// --- mesh tree payloads ---
-				local_fixups.push_back({tree_nodes_field, buf.size()});
-				buf.write(top_nodes.data.data(), top_nodes.size());
-				align16();
-
-				local_fixups.push_back({tree_sections_field, buf.size()});
-				std::vector<std::size_t> section_node_field(sections.size());
-				for (auto i = 0u; i < sections.size(); i++)
-				{
-					const auto& section = sections[i];
-					const auto base = buf.size();
-
-					section_node_field[i] = buf.size();
-					write_hk_array_header(buf,
-						static_cast<int>(section_nodes[i].size() / SIZEOF_NODE_SECTION));
-					for (auto c = 0; c < 3; c++) buf.write<float>(section.mins[c]);
-					buf.write<float>(0.0f);
-					for (auto c = 0; c < 3; c++) buf.write<float>(section.maxs[c]);
-					buf.write<float>(0.0f);
-					if (vertex_format == vertex_storage::packed)
-					{
-						for (auto c = 0; c < 6; c++)
+						const auto& section = sections[si];
+						section_tags[si].resize(section.tags.size());
+						for (auto i = 0u; i < section.tags.size(); i++)
 						{
-							buf.write<float>(section.codec_parms[c]);
+							const auto key = std::make_tuple(
+								section.contents[i] | static_cast<int>(contents_or),
+								section.material_crcs[i], section.user_data[i]);
+
+							auto it = std::find(palette.begin(), palette.end(), key);
+							if (it == palette.end())
+							{
+								palette.emplace_back(key);
+								it = palette.end() - 1;
+							}
+							section_tags[si][i] = static_cast<unsigned short>(
+								std::distance(palette.begin(), it));
 						}
+					}
+
+					std::vector<shape_tag> tag_records;
+					tag_records.reserve(palette.size());
+					for (const auto& entry : palette)
+					{
+						tag_records.emplace_back(shape_tag{
+							filter_contents(static_cast<std::uint32_t>(std::get<0>(entry))),
+							std::get<1>(entry), std::get<2>(entry)});
+					}
+
+					byte_buffer data_runs;
+					std::vector<int> section_first_run(sections.size());
+					std::vector<int> section_run_count(sections.size());
+					for (auto i = 0u; i < sections.size(); i++)
+					{
+						section_first_run[i] = static_cast<int>(data_runs.size() / SIZEOF_DATA_RUN);
+						auto runs = 0;
+						if (physics_asset)
+						{
+							const std::vector<std::uint16_t> untagged(section_tags[i].size(), 0xFFFF);
+							emit_data_runs(data_runs, untagged, runs);
+						}
+						else
+						{
+							emit_data_runs(data_runs, section_tags[i], runs);
+						}
+						section_run_count[i] = runs;
+					}
+
+					byte_buffer buf;
+
+					struct pending_fixup
+					{
+						std::size_t src;
+						std::size_t dst;
+					};
+					std::vector<pending_fixup> local_fixups;
+					std::vector<std::array<int, 3>> global_fixups;
+					std::vector<std::pair<std::size_t, int>> virtual_fixups;
+
+					const auto align16 = [&] { buf.align(16, 0); };
+
+					std::vector<std::size_t> shape_ptr_slots;
+					std::size_t shape_list_offset = 0;
+
+					const int class_shape = physics_asset ? 2 : 1;
+					const int class_shape_data = physics_asset ? 3 : 2;
+
+					const auto tag_count = static_cast<int>(palette.size());
+					auto world_contents = WORLD_SHAPE_CONTENTS;
+					for (const auto& tag : tag_records)
+					{
+						world_contents |= tag.collision_filter;
+					}
+
+					if (const auto override_contents = world_contents_override())
+					{
+						world_contents = *override_contents;
+						if (log_details)
+						{
+							ZONETOOL_INFO("havok: world shape contents overridden to 0x%08X",
+								world_contents);
+						}
+					}
+
+					if (!physics_asset && !xmodel_lod_bone)
+					{
+						shape_list_offset = buf.size();
+
+						const std::array<int, 10> member_counts = {
+							1, 1, 1, 1, 1, 2, 0, tag_count, 1, 1
+						};
+
+						std::array<std::size_t, 10> member_field{};
+						for (auto i = 0; i < 6; i++)
+						{
+							member_field[i] = buf.size();
+							write_hk_array_header(buf, member_counts[i]);
+						}
+						buf.write<std::int32_t>(0);
+						buf.reserve(4);
+						for (auto i = 7; i < 10; i++)
+						{
+							member_field[i] = buf.size();
+							write_hk_array_header(buf, member_counts[i]);
+						}
+
+						if (buf.size() - shape_list_offset != 152)
+						{
+							ZONETOOL_ERROR("havok: HavokPhysicsShapeList is %zu bytes, expected 152",
+								buf.size() - shape_list_offset);
+							return {};
+						}
+
+						align16();
+
+						const auto record_array = [&](const int index, const std::size_t payload)
+						{
+							local_fixups.push_back({member_field[index], payload});
+						};
+
+						const auto shapes_payload = buf.size();
+						record_array(0, shapes_payload);
+						const auto shape_ptr_slot = buf.reserve(8);
+						align16();
+
+						record_array(1, buf.size());
+						buf.write<std::int32_t>(0);
+						align16();
+
+						record_array(2, buf.size());
+						const auto name_ptr_slot = buf.reserve(8);
+						align16();
+						const auto name_payload = buf.size();
+						const char* world_name = "World Entity 0";
+						buf.write(world_name, std::strlen(world_name) + 1);
+						align16();
+						local_fixups.push_back({name_ptr_slot, name_payload});
+
+						record_array(3, buf.size());
+						buf.write<std::int32_t>(static_cast<std::int32_t>(prepared.total_verts));
+						align16();
+						record_array(4, buf.size());
+						buf.write<std::int32_t>(static_cast<std::int32_t>(prepared.mesh_triangles));
+						align16();
+
+						record_array(5, buf.size());
+						for (auto i = 0; i < 3; i++) buf.write<float>(prepared.world_min[i]);
+						buf.write<float>(0.0f);
+						for (auto i = 0; i < 3; i++) buf.write<float>(prepared.world_max[i]);
+						buf.write<float>(0.0f);
+						align16();
+
+						record_array(7, buf.size());
+						for (auto i = 0u; i < palette.size(); i++)
+						{
+							buf.write<std::uint32_t>(tag_records[i].collision_filter);
+							buf.write<std::uint32_t>(tag_records[i].material_crc);
+							buf.write<std::uint16_t>(0xFFFF);
+							buf.reserve(6);
+							buf.write<std::uint64_t>(tag_records[i].user_data);
+						}
+						align16();
+
+						record_array(8, buf.size());
+						buf.write<std::uint32_t>(world_contents);
+						align16();
+						record_array(9, buf.size());
+						buf.write<std::int32_t>(static_cast<std::int32_t>(prepared.total_customs));
+						align16();
+						shape_ptr_slots.push_back(shape_ptr_slot);
+					}
+					else if (xmodel_lod_bone)
+					{
+						virtual_fixups.emplace_back(static_cast<std::size_t>(0), 0);
+						const auto shapes_field = buf.size();
+						write_hk_array_header(buf, 1);
+						const auto names_field = buf.size();
+						write_hk_array_header(buf, 1);
+						const auto tag_data_field = buf.size();
+						write_hk_array_header(buf, static_cast<int>(palette.size()));
+
+						const auto shape_ptr_slot = buf.size();
+						local_fixups.push_back({shapes_field, shape_ptr_slot});
+						buf.reserve(8);
+						align16();
+
+						const auto name_ptr_slot = buf.size();
+						local_fixups.push_back({names_field, name_ptr_slot});
+						buf.reserve(8);
+						const auto name_offset = buf.size();
+						local_fixups.push_back({name_ptr_slot, name_offset});
+						buf.write(xmodel_lod_bone->c_str(), xmodel_lod_bone->size() + 1);
+						align16();
+
+						local_fixups.push_back({tag_data_field, buf.size()});
+						for (const auto& entry : palette)
+						{
+							buf.write<std::uint32_t>(static_cast<std::uint32_t>(std::get<2>(entry)));
+							buf.write<std::uint32_t>(filter_lod_contents(
+								static_cast<std::uint32_t>(std::get<0>(entry))));
+						}
+						align16();
+						shape_ptr_slots.push_back(shape_ptr_slot);
 					}
 					else
 					{
-						// A section with no packed vertices writes this sentinel codec, exactly
-						// as every shipped numPackedVertices == 0 section does.
-						for (auto c = 0; c < 3; c++) buf.write<float>(FLT_MAX);
-						for (auto c = 0; c < 3; c++) buf.write<float>(-INFINITY);
-					}
-					buf.write<std::uint32_t>(
-						static_cast<std::uint32_t>(section_first_packed[i]));
-					// sharedVertices packs (firstSharedVertexIndex << 8) | numPackedVertices.
-					// This descriptor is used even when the section has no shared indices:
-					// stock packed-only physics assets store their packed count in its low byte.
-					buf.write<std::uint32_t>(static_cast<std::uint32_t>(
-						(section_first_vert[i] << 8) |
-						(vertex_format == vertex_storage::packed ? section.verts.size() : 0)));
-					buf.write<std::uint32_t>(static_cast<std::uint32_t>(
-						(section_first_prim[i] << 8) | section.primitives.size()));
-					buf.write<std::uint32_t>(static_cast<std::uint32_t>(
-						(section_first_run[i] << 8) | section_run_count[i]));
-					buf.write<std::uint8_t>(vertex_format == vertex_storage::packed
-						? static_cast<std::uint8_t>(section.verts.size()) : 0); // numPackedVertices
-					buf.write<std::uint8_t>(vertex_format == vertex_storage::shared
-						? static_cast<std::uint8_t>(section.verts.size()) : 0); // numSharedIndices
-					buf.write<std::uint16_t>(static_cast<std::uint16_t>(leaf_nodes[i])); // leafIndex
-					// Which 65,536-vertex page of sharedVertices this section's indices are
-					// relative to. See the paging note where sharedVerticesIndex is built.
-					buf.write<std::uint8_t>(static_cast<std::uint8_t>(section_page[i]));
-					buf.write<std::uint8_t>(0); // flags
-					buf.write<std::uint8_t>(0); // layerData
-					buf.write<std::uint8_t>(0); // unusedData
+						virtual_fixups.emplace_back(static_cast<std::size_t>(0), 0);
+						buf.reserve(8);
+						const auto system_data_slot = buf.reserve(8);
 
-					if (buf.size() - base != SIZEOF_SECTION)
+						std::array<std::size_t, 8> lookup_field{};
+						const int lookup_count[8] = {1, 1, 0, 1, 1, 1, 0, 1};
+						for (auto i = 0; i < 8; i++)
+						{
+							lookup_field[i] = buf.size();
+							write_hk_array_header(buf, lookup_count[i]);
+						}
+						if (buf.size() != 144)
+						{
+							ZONETOOL_ERROR("havok: HavokPhysicsAsset is %zu bytes, expected 144",
+								buf.size());
+							return {};
+						}
+
+						const std::uint32_t lookup_value[8] = {
+							physics_asset->body_quality_crc, physics_asset->material_crc,
+							0, 0, 0, 0, 0, 0
+						};
+						for (auto i = 0; i < 8; i++)
+						{
+							if (!lookup_count[i]) continue;
+							local_fixups.push_back({lookup_field[i], buf.size()});
+							buf.write<std::uint32_t>(lookup_value[i]);
+							align16();
+						}
+
+						const auto system_data_offset = buf.size();
+						global_fixups.push_back({static_cast<int>(system_data_slot), 2,
+							static_cast<int>(system_data_offset)});
+						virtual_fixups.emplace_back(system_data_offset, 1);
+
+						buf.reserve(16);
+						write_hk_array_header(buf, 0);
+						write_hk_array_header(buf, 0);
+						write_hk_array_header(buf, 0);
+						const auto body_cinfos_field = buf.size();
+						write_hk_array_header(buf, 1);
+						write_hk_array_header(buf, 0);
+						const auto referenced_field = buf.size();
+						write_hk_array_header(buf, 1);
+						const auto system_name_slot = buf.reserve(8);
+						if (buf.size() - system_data_offset != 120)
+						{
+							ZONETOOL_ERROR("havok: hknpPhysicsSystemData is %zu bytes, expected 120",
+								buf.size() - system_data_offset);
+							return {};
+						}
+						align16();
+
+						const auto body_offset = buf.size();
+						local_fixups.push_back({body_cinfos_field, body_offset});
+						const auto body_shape_slot = buf.reserve(8);
+						buf.write<std::int32_t>(0);
+						buf.write<std::uint32_t>(physics_asset->body_contents);
+						buf.write<std::uint16_t>(0xFFFF);
+						buf.write<std::uint8_t>(0xFF);
+						buf.reserve(5);
+						buf.write<std::uint64_t>(0);
+						const auto body_name_slot = buf.reserve(8);
+						buf.write<std::uint8_t>(0);
+						buf.reserve(7);
+						for (auto i = 0; i < 2; i++)
+						{
+							buf.write<float>(0.0f); buf.write<float>(0.0f);
+							buf.write<float>(0.0f); buf.write<float>(1.0f);
+						}
+						buf.reserve(32);
+						buf.write<float>(-1.0f);
+						buf.reserve(12);
+						buf.write<std::uint16_t>(0xFFFF);
+						buf.write<std::uint16_t>(0x0000);
+						buf.write<std::uint32_t>(0x7FFFFFFFu);
+						buf.write<std::uint32_t>(0x7FFFFFFFu);
+						buf.write<std::uint32_t>(0);
+						buf.reserve(16);
+						if (buf.size() - body_offset != 160)
+						{
+							ZONETOOL_ERROR("havok: hknpBodyCinfo is %zu bytes, expected 160",
+								buf.size() - body_offset);
+							return {};
+						}
+
+						local_fixups.push_back({body_name_slot, buf.size()});
+						buf.write(physics_asset->body_name.c_str(),
+							physics_asset->body_name.size() + 1);
+						align16();
+
+						local_fixups.push_back({referenced_field, buf.size()});
+						const auto referenced_slot = buf.reserve(8);
+						align16();
+
+						local_fixups.push_back({system_name_slot, buf.size()});
+						const char* system_name = "Default Physics System Data";
+						buf.write(system_name, std::strlen(system_name) + 1);
+						align16();
+
+						shape_ptr_slots.push_back(body_shape_slot);
+						shape_ptr_slots.push_back(referenced_slot);
+					}
+
+					const auto shape_offset = buf.size();
+					if (!physics_asset && !xmodel_lod_bone)
 					{
-						ZONETOOL_ERROR("havok: section is %zu bytes, expected %d",
-							buf.size() - base, SIZEOF_SECTION);
+						virtual_fixups.emplace_back(shape_list_offset, 0);
+					}
+					virtual_fixups.emplace_back(shape_offset, class_shape);
+
+					for (const auto slot : shape_ptr_slots)
+					{
+						global_fixups.push_back({static_cast<int>(slot), 2,
+							static_cast<int>(shape_offset)});
+					}
+
+					buf.reserve(16);
+					buf.write<std::uint16_t>(4);
+					buf.write<std::uint8_t>(static_cast<std::uint8_t>(prepared.bits_per_key));
+					buf.write<std::uint8_t>(2);
+					buf.write<float>(prepared.convex_radius);
+					buf.write<std::uint64_t>(0);
+					buf.reserve(8);
+					buf.reserve(8);
+					buf.write<std::uint32_t>(0xFFFFFFFF);
+					buf.write<std::uint32_t>(0);
+					write_hk_array_header(buf, 0);
+					write_hk_array_header(buf, 0);
+					buf.write<std::uint32_t>(0xFFFFFFFF);
+					buf.reserve(4);
+					const auto shape_data_slot = buf.reserve(8);
+
+					const auto quad_field = buf.size();
+					write_hk_array_header(buf, prepared.quad_words);
+					buf.write<std::int32_t>(prepared.quad_bits);
+					buf.reserve(4);
+					const auto interior_field = buf.size();
+					write_hk_array_header(buf, prepared.interior_words);
+					buf.write<std::int32_t>(prepared.interior_bits);
+					buf.reserve(4);
+					buf.write<std::int32_t>(0);
+					buf.write<std::int32_t>(0);
+
+					if (buf.size() - shape_offset != SIZEOF_COMPRESSED_MESH_SHAPE)
+					{
+						ZONETOOL_ERROR("havok: hknpCompressedMeshShape is %zu bytes, expected %d",
+							buf.size() - shape_offset, SIZEOF_COMPRESSED_MESH_SHAPE);
 						return {};
 					}
-				}
-				align16();
-
-				for (auto i = 0u; i < sections.size(); i++)
-				{
-					local_fixups.push_back({section_node_field[i], buf.size()});
-					buf.write(section_nodes[i].data.data(), section_nodes[i].size());
 					align16();
-				}
 
-				local_fixups.push_back({tree_primitives_field, buf.size()});
-				buf.write(primitives.data.data(), primitives.size());
-				align16();
-
-				if (!shared_vertex_index.data.empty())
-				{
-					local_fixups.push_back({tree_svi_field, buf.size()});
-					buf.write(shared_vertex_index.data.data(), shared_vertex_index.size());
-					align16();
-				}
-
-				if (!packed_vertices.data.empty())
-				{
-					local_fixups.push_back({tree_packed_field, buf.size()});
-					buf.write(packed_vertices.data.data(), packed_vertices.size());
-					align16();
-				}
-
-				if (!shared_vertices.data.empty())
-				{
-					local_fixups.push_back({tree_shared_field, buf.size()});
-					buf.write(shared_vertices.data.data(), shared_vertices.size());
-					align16();
-				}
-
-				local_fixups.push_back({tree_runs_field, buf.size()});
-				buf.write(data_runs.data.data(), data_runs.size());
-				align16();
-
-				const auto data_size = buf.size();
-
-				byte_buffer names;
-				const auto write_name = [&](const std::uint32_t sig, const char* name)
-				{
-					names.write<std::uint32_t>(sig);
-					names.write<std::uint8_t>(0x09);
-					const auto offset = names.size();
-					names.write(name, std::strlen(name) + 1);
-					return offset;
-				};
-
-				write_name(SIG_HK_CLASS, "hkClass");
-				write_name(SIG_HK_CLASS_MEMBER, "hkClassMember");
-				write_name(SIG_HK_CLASS_ENUM, "hkClassEnum");
-				write_name(SIG_HK_CLASS_ENUM_ITEM, "hkClassEnumItem");
-
-				std::array<std::size_t, 4> name_offsets{};
-				if (xmodel_lod_bone)
-				{
-					name_offsets[0] = write_name(SIG_XMODEL_LOD, "HavokPhysicsXModelLOD");
-					name_offsets[1] = write_name(SIG_COMPRESSED_MESH_SHAPE,
-						"hknpCompressedMeshShape");
-					name_offsets[2] = write_name(SIG_COMPRESSED_MESH_SHAPE_DATA,
-						"hknpCompressedMeshShapeData");
-				}
-				else if (!physics_asset)
-				{
-					name_offsets[0] = write_name(SIG_SHAPE_LIST, "HavokPhysicsShapeList");
-					name_offsets[1] = write_name(SIG_COMPRESSED_MESH_SHAPE,
-						"hknpCompressedMeshShape");
-					name_offsets[2] = write_name(SIG_COMPRESSED_MESH_SHAPE_DATA,
-						"hknpCompressedMeshShapeData");
-				}
-				else
-				{
-					name_offsets[0] = write_name(SIG_PHYSICS_ASSET, "HavokPhysicsAsset");
-					name_offsets[1] = write_name(SIG_PHYSICS_SYSTEM_DATA,
-						"hknpPhysicsSystemData");
-					name_offsets[2] = write_name(SIG_COMPRESSED_MESH_SHAPE,
-						"hknpCompressedMeshShape");
-					name_offsets[3] = write_name(SIG_COMPRESSED_MESH_SHAPE_DATA,
-						"hknpCompressedMeshShapeData");
-				}
-				names.align(16, 0xFF);
-
-				// Local fixups are ordered by destination, as in shipped files.
-				std::sort(local_fixups.begin(), local_fixups.end(),
-					[](const pending_fixup& a, const pending_fixup& b)
+					local_fixups.push_back({quad_field, buf.size()});
+					for (const auto word : prepared.quad_bitfield)
 					{
-						return a.dst < b.dst;
-					});
+						buf.write<std::uint32_t>(word);
+					}
+					align16();
+					local_fixups.push_back({interior_field, buf.size()});
+					buf.fill(static_cast<std::size_t>(prepared.interior_words) * 4, 0);
+					align16();
 
-				// Each fixup table is padded to 16 bytes with 0xFF; the padding counts towards the table's size.
-				byte_buffer fixups;
-				for (const auto& fixup : local_fixups)
-				{
-					fixups.write<std::int32_t>(static_cast<std::int32_t>(fixup.src));
-					fixups.write<std::int32_t>(static_cast<std::int32_t>(fixup.dst));
-				}
-				fixups.align(16, 0xFF);
-				const auto local_size = fixups.size();
+					const auto data_offset = buf.size();
+					virtual_fixups.emplace_back(data_offset, class_shape_data);
+					global_fixups.push_back({static_cast<int>(shape_data_slot), 2,
+						static_cast<int>(data_offset)});
 
-				std::sort(global_fixups.begin(), global_fixups.end(),
-					[](const std::array<int, 3>& a, const std::array<int, 3>& b)
+					buf.reserve(16);
+					const auto tree_offset = buf.size();
+
+					const auto tree_nodes_field = buf.size();
+					write_hk_array_header(buf, static_cast<int>(prepared.top_nodes.size() / SIZEOF_NODE_TOP));
+					for (auto i = 0; i < 3; i++) buf.write<float>(prepared.world_min[i]);
+					buf.write<float>(0.0f);
+					for (auto i = 0; i < 3; i++) buf.write<float>(prepared.world_max[i]);
+					buf.write<float>(0.0f);
+					buf.write<std::int32_t>(prepared.num_primitive_keys);
+					buf.write<std::int32_t>(prepared.bits_per_key);
+					buf.write<std::uint32_t>(static_cast<std::uint32_t>(prepared.max_key));
+					buf.reserve(4);
+					const auto tree_sections_field = buf.size();
+					write_hk_array_header(buf, section_count);
+					const auto tree_primitives_field = buf.size();
+					write_hk_array_header(buf, static_cast<int>(prepared.total_prims));
+					const auto tree_svi_field = buf.size();
+					write_hk_array_header(buf, static_cast<int>(prepared.shared_vertex_index.size() / 2));
+					const auto tree_packed_field = buf.size();
+					write_hk_array_header(buf, static_cast<int>(prepared.packed_vertices.size() / 4));
+					const auto tree_shared_field = buf.size();
+					write_hk_array_header(buf, static_cast<int>(prepared.shared_vertices.size() / 8));
+					const auto tree_runs_field = buf.size();
+					write_hk_array_header(buf, static_cast<int>(data_runs.size() / SIZEOF_DATA_RUN));
+
+					if (buf.size() - tree_offset != SIZEOF_MESH_TREE)
 					{
-						return a[0] < b[0];
-					});
-				for (const auto& fixup : global_fixups)
-				{
-					fixups.write<std::int32_t>(fixup[0]);
-					fixups.write<std::int32_t>(fixup[1]);
-					fixups.write<std::int32_t>(fixup[2]);
+						ZONETOOL_ERROR("havok: mesh tree is %zu bytes, expected %d",
+							buf.size() - tree_offset, SIZEOF_MESH_TREE);
+						return {};
+					}
+
+					buf.reserve(8);
+					const auto simd_field = buf.size();
+					write_hk_array_header(buf, static_cast<int>(prepared.simd_nodes.size()));
+					write_hk_array_header(buf, 0);
+					write_hk_array_header(buf, 0);
+					write_hk_array_header(buf, 0);
+					buf.reserve(8);
+
+					if (buf.size() - data_offset != SIZEOF_COMPRESSED_MESH_SHAPE_DATA)
+					{
+						ZONETOOL_ERROR("havok: hknpCompressedMeshShapeData is %zu bytes, expected %d",
+							buf.size() - data_offset, SIZEOF_COMPRESSED_MESH_SHAPE_DATA);
+						return {};
+					}
+					align16();
+
+					local_fixups.push_back({simd_field, buf.size()});
+					for (const auto& node : prepared.simd_nodes)
+					{
+						for (auto c = 0; c < 3; c++)
+						{
+							buf.write(node.lo[c], sizeof(node.lo[c]));
+							buf.write(node.hi[c], sizeof(node.hi[c]));
+						}
+						buf.write(node.data, sizeof(node.data));
+					}
+					align16();
+
+					local_fixups.push_back({tree_nodes_field, buf.size()});
+					buf.write(prepared.top_nodes.data.data(), prepared.top_nodes.size());
+					align16();
+
+					local_fixups.push_back({tree_sections_field, buf.size()});
+					std::vector<std::size_t> section_node_field(sections.size());
+					for (auto i = 0u; i < sections.size(); i++)
+					{
+						const auto& section = sections[i];
+						const auto base = buf.size();
+
+						section_node_field[i] = buf.size();
+						write_hk_array_header(buf,
+							static_cast<int>(prepared.section_nodes[i].size() / SIZEOF_NODE_SECTION));
+						for (auto c = 0; c < 3; c++) buf.write<float>(section.mins[c]);
+						buf.write<float>(0.0f);
+						for (auto c = 0; c < 3; c++) buf.write<float>(section.maxs[c]);
+						buf.write<float>(0.0f);
+						if (prepared.vertex_format == vertex_storage::packed)
+						{
+							for (auto c = 0; c < 6; c++)
+							{
+								buf.write<float>(section.codec_parms[c]);
+							}
+						}
+						else
+						{
+							for (auto c = 0; c < 3; c++) buf.write<float>(FLT_MAX);
+							for (auto c = 0; c < 3; c++) buf.write<float>(-INFINITY);
+						}
+						buf.write<std::uint32_t>(
+							static_cast<std::uint32_t>(prepared.section_first_packed[i]));
+						buf.write<std::uint32_t>(static_cast<std::uint32_t>(
+							(prepared.section_first_vert[i] << 8) |
+							(prepared.vertex_format == vertex_storage::packed ? section.verts.size() : 0)));
+						buf.write<std::uint32_t>(static_cast<std::uint32_t>(
+							(prepared.section_first_prim[i] << 8) | section.primitives.size()));
+						buf.write<std::uint32_t>(static_cast<std::uint32_t>(
+							(section_first_run[i] << 8) | section_run_count[i]));
+						buf.write<std::uint8_t>(prepared.vertex_format == vertex_storage::packed
+							? static_cast<std::uint8_t>(section.verts.size()) : 0);
+						buf.write<std::uint8_t>(prepared.vertex_format == vertex_storage::shared
+							? static_cast<std::uint8_t>(section.verts.size()) : 0);
+						buf.write<std::uint16_t>(static_cast<std::uint16_t>(prepared.leaf_nodes[i]));
+						buf.write<std::uint8_t>(static_cast<std::uint8_t>(prepared.section_page[i]));
+						buf.write<std::uint8_t>(0);
+						buf.write<std::uint8_t>(0);
+						buf.write<std::uint8_t>(0);
+
+						if (buf.size() - base != SIZEOF_SECTION)
+						{
+							ZONETOOL_ERROR("havok: section is %zu bytes, expected %d",
+								buf.size() - base, SIZEOF_SECTION);
+							return {};
+						}
+					}
+					align16();
+
+					for (auto i = 0u; i < sections.size(); i++)
+					{
+						local_fixups.push_back({section_node_field[i], buf.size()});
+						buf.write(prepared.section_nodes[i].data.data(), prepared.section_nodes[i].size());
+						align16();
+					}
+
+					local_fixups.push_back({tree_primitives_field, buf.size()});
+					buf.write(prepared.primitives.data.data(), prepared.primitives.size());
+					align16();
+
+					if (!prepared.shared_vertex_index.data.empty())
+					{
+						local_fixups.push_back({tree_svi_field, buf.size()});
+						buf.write(prepared.shared_vertex_index.data.data(), prepared.shared_vertex_index.size());
+						align16();
+					}
+
+					if (!prepared.packed_vertices.data.empty())
+					{
+						local_fixups.push_back({tree_packed_field, buf.size()});
+						buf.write(prepared.packed_vertices.data.data(), prepared.packed_vertices.size());
+						align16();
+					}
+
+					if (!prepared.shared_vertices.data.empty())
+					{
+						local_fixups.push_back({tree_shared_field, buf.size()});
+						buf.write(prepared.shared_vertices.data.data(), prepared.shared_vertices.size());
+						align16();
+					}
+
+					local_fixups.push_back({tree_runs_field, buf.size()});
+					buf.write(data_runs.data.data(), data_runs.size());
+					align16();
+
+					const auto data_size = buf.size();
+
+					byte_buffer names;
+					const auto write_name = [&](const std::uint32_t sig, const char* name)
+					{
+						names.write<std::uint32_t>(sig);
+						names.write<std::uint8_t>(0x09);
+						const auto offset = names.size();
+						names.write(name, std::strlen(name) + 1);
+						return offset;
+					};
+
+					write_name(SIG_HK_CLASS, "hkClass");
+					write_name(SIG_HK_CLASS_MEMBER, "hkClassMember");
+					write_name(SIG_HK_CLASS_ENUM, "hkClassEnum");
+					write_name(SIG_HK_CLASS_ENUM_ITEM, "hkClassEnumItem");
+
+					std::array<std::size_t, 4> name_offsets{};
+					if (xmodel_lod_bone)
+					{
+						name_offsets[0] = write_name(SIG_XMODEL_LOD, "HavokPhysicsXModelLOD");
+						name_offsets[1] = write_name(SIG_COMPRESSED_MESH_SHAPE,
+							"hknpCompressedMeshShape");
+						name_offsets[2] = write_name(SIG_COMPRESSED_MESH_SHAPE_DATA,
+							"hknpCompressedMeshShapeData");
+					}
+					else if (!physics_asset)
+					{
+						name_offsets[0] = write_name(SIG_SHAPE_LIST, "HavokPhysicsShapeList");
+						name_offsets[1] = write_name(SIG_COMPRESSED_MESH_SHAPE,
+							"hknpCompressedMeshShape");
+						name_offsets[2] = write_name(SIG_COMPRESSED_MESH_SHAPE_DATA,
+							"hknpCompressedMeshShapeData");
+					}
+					else
+					{
+						name_offsets[0] = write_name(SIG_PHYSICS_ASSET, "HavokPhysicsAsset");
+						name_offsets[1] = write_name(SIG_PHYSICS_SYSTEM_DATA,
+							"hknpPhysicsSystemData");
+						name_offsets[2] = write_name(SIG_COMPRESSED_MESH_SHAPE,
+							"hknpCompressedMeshShape");
+						name_offsets[3] = write_name(SIG_COMPRESSED_MESH_SHAPE_DATA,
+							"hknpCompressedMeshShapeData");
+					}
+					names.align(16, 0xFF);
+
+					std::sort(local_fixups.begin(), local_fixups.end(),
+						[](const pending_fixup& a, const pending_fixup& b)
+						{
+							return a.dst < b.dst;
+						});
+
+					byte_buffer fixups;
+					for (const auto& fixup : local_fixups)
+					{
+						fixups.write<std::int32_t>(static_cast<std::int32_t>(fixup.src));
+						fixups.write<std::int32_t>(static_cast<std::int32_t>(fixup.dst));
+					}
+					fixups.align(16, 0xFF);
+					const auto local_size = fixups.size();
+
+					std::sort(global_fixups.begin(), global_fixups.end(),
+						[](const std::array<int, 3>& a, const std::array<int, 3>& b)
+						{
+							return a[0] < b[0];
+						});
+					for (const auto& fixup : global_fixups)
+					{
+						fixups.write<std::int32_t>(fixup[0]);
+						fixups.write<std::int32_t>(fixup[1]);
+						fixups.write<std::int32_t>(fixup[2]);
+					}
+					fixups.align(16, 0xFF);
+					const auto global_size = fixups.size() - local_size;
+
+					for (const auto& fixup : virtual_fixups)
+					{
+						fixups.write<std::int32_t>(static_cast<std::int32_t>(fixup.first));
+						fixups.write<std::int32_t>(0);
+						fixups.write<std::int32_t>(static_cast<std::int32_t>(name_offsets[fixup.second]));
+					}
+					fixups.align(16, 0xFF);
+					const auto virtual_size = fixups.size() - local_size - global_size;
+
+					byte_buffer file;
+					file.write<std::uint32_t>(HK_MAGIC0);
+					file.write<std::uint32_t>(HK_MAGIC1);
+					file.write<std::int32_t>(0);
+					file.write<std::int32_t>(HK_FILE_VERSION);
+					file.write<std::uint8_t>(8);
+					file.write<std::uint8_t>(1);
+					file.write<std::uint8_t>(0);
+					file.write<std::uint8_t>(1);
+					file.write<std::int32_t>(3);
+					file.write<std::int32_t>(2);
+					file.write<std::int32_t>(0);
+					file.write<std::int32_t>(0);
+					file.write<std::int32_t>(static_cast<std::int32_t>(name_offsets[0]));
+					const char* version = "hk_2014.2.5-r1";
+					const auto version_length = std::strlen(version) + 1;
+					file.write(version, version_length);
+					file.fill(16 - version_length, 0xFF);
+					file.write<std::int32_t>(0);
+					file.write<std::uint16_t>(HK_MAX_PREDICATE);
+					file.write<std::uint16_t>(0);
+
+					const auto names_start = HK_HEADER_SIZE + 3 * HK_SECTION_HEADER_SIZE;
+					const auto data_start = names_start + names.size();
+
+					const auto write_section_header = [&](const char* tag, const std::size_t abs,
+						const std::size_t payload, const std::size_t local, const std::size_t global,
+						const std::size_t virt)
+					{
+						char name[19] = {};
+						std::strncpy(name, tag, sizeof(name));
+						file.write(name, sizeof(name));
+						file.write<std::uint8_t>(0xFF);
+						file.write<std::int32_t>(static_cast<std::int32_t>(abs));
+						file.write<std::int32_t>(static_cast<std::int32_t>(payload));
+						file.write<std::int32_t>(static_cast<std::int32_t>(payload + local));
+						file.write<std::int32_t>(static_cast<std::int32_t>(payload + local + global));
+						const auto end = payload + local + global + virt;
+						file.write<std::int32_t>(static_cast<std::int32_t>(end));
+						file.write<std::int32_t>(static_cast<std::int32_t>(end));
+						file.write<std::int32_t>(static_cast<std::int32_t>(end));
+						file.fill(16, 0xFF);
+					};
+
+					write_section_header("__classnames__", names_start, names.size(), 0, 0, 0);
+					write_section_header("__types__", data_start, 0, 0, 0, 0);
+					write_section_header("__data__", data_start, data_size, local_size, global_size,
+						virtual_size);
+
+					file.write(names.data.data(), names.size());
+					file.write(buf.data.data(), buf.size());
+					file.write(fixups.data.data(), fixups.size());
+
+					if (log_details)
+					{
+						for (auto i = 0u; i < palette.size(); i++)
+						{
+							ZONETOOL_INFO("  tag %2u  filter 0x%08X (raw 0x%08X)  crc 0x%08X  "
+								"userData 0x%016llX", i,
+								tag_records[i].collision_filter,
+								static_cast<std::uint32_t>(std::get<0>(palette[i])),
+								tag_records[i].material_crc,
+								static_cast<unsigned long long>(tag_records[i].user_data));
+						}
+
+						ZONETOOL_INFO("havok: world shape built -- %zu input triangles (%d mesh triangles), "
+							"%zu convex custom primitives, %d sections, %d surface tags, "
+							"contents 0x%08X, %zu bytes",
+							prepared.input_triangle_count, prepared.mesh_triangles, prepared.total_customs,
+							section_count, tag_count, world_contents, file.size());
+					}
+
+					if (out_tags)
+					{
+						*out_tags = tag_records;
+					}
+
+					return file.data;
 				}
-				fixups.align(16, 0xFF);
-				const auto global_size = fixups.size() - local_size;
-
-				for (const auto& fixup : virtual_fixups)
-				{
-					fixups.write<std::int32_t>(static_cast<std::int32_t>(fixup.first));
-					fixups.write<std::int32_t>(0);
-					fixups.write<std::int32_t>(static_cast<std::int32_t>(name_offsets[fixup.second]));
-				}
-				fixups.align(16, 0xFF);
-				const auto virtual_size = fixups.size() - local_size - global_size;
-
-				byte_buffer file;
-				file.write<std::uint32_t>(HK_MAGIC0);
-				file.write<std::uint32_t>(HK_MAGIC1);
-				file.write<std::int32_t>(0); // userTag
-				file.write<std::int32_t>(HK_FILE_VERSION);
-				file.write<std::uint8_t>(8); // pointerSize
-				file.write<std::uint8_t>(1); // littleEndian
-				file.write<std::uint8_t>(0); // reuseBaseClassPadding
-				file.write<std::uint8_t>(1); // emptyBaseClassOptimization
-				file.write<std::int32_t>(3); // numSections
-				file.write<std::int32_t>(2); // contentsSectionIndex
-				file.write<std::int32_t>(0); // contentsSectionOffset
-				file.write<std::int32_t>(0); // contentsClassNameSectionIndex
-				file.write<std::int32_t>(static_cast<std::int32_t>(name_offsets[0]));
-				const char* version = "hk_2014.2.5-r1";
-				const auto version_length = std::strlen(version) + 1;
-				file.write(version, version_length);
-				// hkPackfileHeader() memsets itself to -1 before assigning fields, so the
-				// tail of contentsVersion stays 0xFF rather than 0.
-				file.fill(16 - version_length, 0xFF);
-				file.write<std::int32_t>(0); // flags
-				file.write<std::uint16_t>(HK_MAX_PREDICATE);
-				file.write<std::uint16_t>(0);
-
-				const auto names_start = HK_HEADER_SIZE + 3 * HK_SECTION_HEADER_SIZE;
-				const auto data_start = names_start + names.size();
-
-				const auto write_section_header = [&](const char* tag, const std::size_t abs,
-					const std::size_t payload, const std::size_t local, const std::size_t global,
-					const std::size_t virt)
-				{
-					char name[19] = {};
-					std::strncpy(name, tag, sizeof(name));
-					file.write(name, sizeof(name));
-					file.write<std::uint8_t>(0xFF); // m_nullByte
-					file.write<std::int32_t>(static_cast<std::int32_t>(abs));
-					file.write<std::int32_t>(static_cast<std::int32_t>(payload));
-					file.write<std::int32_t>(static_cast<std::int32_t>(payload + local));
-					file.write<std::int32_t>(static_cast<std::int32_t>(payload + local + global));
-					const auto end = payload + local + global + virt;
-					file.write<std::int32_t>(static_cast<std::int32_t>(end));
-					file.write<std::int32_t>(static_cast<std::int32_t>(end));
-					file.write<std::int32_t>(static_cast<std::int32_t>(end));
-					file.fill(16, 0xFF); // m_pad[4]
-				};
-
-				write_section_header("__classnames__", names_start, names.size(), 0, 0, 0);
-				write_section_header("__types__", data_start, 0, 0, 0, 0);
-				write_section_header("__data__", data_start, data_size, local_size, global_size,
-					virtual_size);
-
-				file.write(names.data.data(), names.size());
-				file.write(buf.data.data(), buf.size());
-				file.write(fixups.data.data(), fixups.size());
-
-				// DIAGNOSTIC: every shapeTagData entry as it was written -- the filtered
-				// collisionFilterInfo, the material CRC and the full userData word.
-				for (auto i = 0u; i < palette.size(); i++)
-				{
-					ZONETOOL_INFO("  tag %2u  filter 0x%08X (raw 0x%08X)  crc 0x%08X  "
-						"userData 0x%016llX", i,
-						tag_records[i].collision_filter,
-						static_cast<std::uint32_t>(std::get<0>(palette[i])),
-						tag_records[i].material_crc,
-						static_cast<unsigned long long>(tag_records[i].user_data));
-				}
-
-				ZONETOOL_INFO("havok: %s built -- %zu input triangles (%d mesh triangles), "
-					"%zu convex custom primitives, %d sections, %d surface tags, "
-					"contents 0x%08X, %zu bytes",
-					physics_asset ? "model physics asset" : "world shape",
-					input.triangles.size(), mesh_triangles, total_customs, section_count,
-					tag_count, world_contents, file.size());
-
-				if (out_tags)
-				{
-					*out_tags = tag_records;
-				}
-
-				return file.data;
 			}
 
-			// The ents blob holds one hknpDynamicCompoundShape of hknpConvexPolytopeShapes per brush model, indexed
-			// by physicsShapeOverrideIdx. Per shape: compound (208) | instances (128*L) | per convex { object (96) |
-			// verts | planes | faces | indices | connectivity (48) | vertexEdges | faceLinks } | compoundData (56) |
-			// tree nodes (32 * (2L+1)), every array payload 16-byte aligned.
 			std::vector<std::uint8_t> build_world_shape(const mesh_input& input,
 				std::vector<shape_tag>* out_tags)
 			{
-				return build_mesh_blob(input, nullptr, nullptr, out_tags);
+				prepared_mesh prepared{};
+				if (!prepare_mesh(input, true, prepared))
+				{
+					return {};
+				}
+				return emit_mesh_blob(prepared, nullptr, nullptr, 0, out_tags);
 			}
 
 			std::vector<std::uint8_t> build_model_physics_asset(const mesh_input& input,
 				const physics_asset_input& physics_asset)
 			{
-				return build_mesh_blob(input, &physics_asset);
+				prepared_mesh prepared{};
+				if (!prepare_mesh(input, false, prepared))
+				{
+					return {};
+				}
+				return emit_mesh_blob(prepared, &physics_asset, nullptr, 0, nullptr);
 			}
 
 			std::vector<std::uint8_t> build_model_physics_lod(const mesh_input& input,
 				const std::string& bone_name)
 			{
-				return build_mesh_blob(input, nullptr, &bone_name);
+				prepared_mesh prepared{};
+				if (!prepare_mesh(input, false, prepared))
+				{
+					return {};
+				}
+				return emit_mesh_blob(prepared, nullptr, &bone_name, 0, nullptr);
+			}
+
+			void build_model_physics_pair(const mesh_input& input,
+				const physics_asset_input& physics_asset,
+				const std::string& lod_bone_name,
+				const std::uint32_t lod_contents_or,
+				std::vector<std::uint8_t>& out_asset_blob,
+				std::vector<std::uint8_t>& out_lod_blob)
+			{
+				out_asset_blob.clear();
+				out_lod_blob.clear();
+				prepared_mesh prepared{};
+				if (!prepare_mesh(input, false, prepared))
+				{
+					return;
+				}
+				out_asset_blob = emit_mesh_blob(prepared, &physics_asset, nullptr, 0, nullptr);
+				if (!out_asset_blob.empty() && !lod_bone_name.empty())
+				{
+					out_lod_blob = emit_mesh_blob(prepared, nullptr, &lod_bone_name, lod_contents_or, nullptr);
+				}
 			}
 
 			std::vector<std::uint8_t> build_ents_shape_list(const ents_input& input,

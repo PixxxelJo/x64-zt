@@ -199,6 +199,7 @@ namespace zonetool::h1
 					{"m_l_sm_lmpb_ndw_b0c0n0sd0sr0_cltrans",    {"mo_l_sm_ndw_blend_i0c0s0n0"}},
 					{"m_l_sm_heat_ndw_b0c0sd0p0_cltrans",       {"mo_l_sm_ndw_blend_i0c0s0"}},
 					{"mce_effect_zf_falloff_add_ndw_ua",        {"mo_effect_zfeather_falloff_add_lin_ndw_ua_uvd_nocast"}},
+					{"mce_effect_zf_add_ndw_hilite_z_edges",    {"mo_effect_zfeather_add_lin_ndw_ua_uvd_nocast"}},
 					{"post_spritelight",                        {"eq_effect_add_lin_ndw_nocast"}}, // TODO: unproven blend
 					{"m_l_sm_heat_ndw_b0c0sd0_cltrans",         {"mo_l_sm_ndw_blend_i0c0s0"}},
 					{"m_l_sm_lmpb_ndw_b0c0n0sd0sr0_cltrans_sst",{"mo_l_sm_ndw_blend_i0c0s0n0"}},
