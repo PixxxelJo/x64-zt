@@ -66,7 +66,7 @@ namespace zonetool::h1
 					return elem->elemType == FX_ELEM_TYPE_CLOUD || elem->elemType == FX_ELEM_TYPE_SPARK_CLOUD;
 				}
 
-				bool is_sprite(const FxElemDef* elem)
+				bool is_raw_sprite(const FxElemDef* elem)
 				{
 					switch (elem->elemType)
 					{
@@ -83,18 +83,57 @@ namespace zonetool::h1
 					}
 				}
 
-				bool is_lit(const FxElemDef* elem)
-				{
-					return elem->elemLitType != FX_ELEM_LIT_TYPE_NONE && elem->hdrLightingFrac > 0.0f;
-				}
-
 				const FxElemVisuals& visual_at(const FxElemDef* elem, const int index)
 				{
 					return elem->visualCount > 1 ? elem->visuals.array[index] : elem->visuals.instance;
 				}
 
+				bool is_post_spritelight(const FxElemDef* elem)
+				{
+					if (!is_raw_sprite(elem) || elem->visualCount < 1)
+					{
+						return false;
+					}
+					if (elem->visualCount > 1 && !elem->visuals.array)
+					{
+						return false;
+					}
+					const auto* mat = visual_at(elem, 0).material;
+					if (!mat || !mat->name || !*mat->name)
+					{
+						return false;
+					}
+					if (!mat->techniqueSet)
+					{
+						if (const auto* full = db_find_x_asset_header_safe(ASSET_TYPE_MATERIAL, mat->name).material; full && full->techniqueSet)
+						{
+							mat = full;
+						}
+					}
+					if (mat->techniqueSet && mat->techniqueSet->name)
+					{
+						return std::strcmp(mat->techniqueSet->name, "post_spritelight") == 0;
+					}
+					return std::strcmp(mat->name, "fx_post_light_sprite") == 0;
+				}
+
+				bool is_sprite(const FxElemDef* elem)
+				{
+					return is_raw_sprite(elem) && !is_post_spritelight(elem);
+				}
+
+				bool is_lit(const FxElemDef* elem)
+				{
+					return elem->elemLitType != FX_ELEM_LIT_TYPE_NONE && elem->hdrLightingFrac > 0.0f;
+				}
+
 				bool is_elem_convertible(const FxEffectDef* asset, const FxElemDef* elem)
 				{
+					if (is_post_spritelight(elem))
+					{
+						return true;
+					}
+
 					switch (elem->elemType)
 					{
 					case FX_ELEM_TYPE_SPARK_FOUNTAIN:
@@ -443,7 +482,7 @@ namespace zonetool::h1
 				void set_light_def(emitter_build& build, unsigned int& flags, target::ParticleLinkedAssetListDef& list)
 				{
 					const auto elem = build.elem;
-					const auto light_def = elem->visualCount ? visual_at(elem, 0).lightDef : nullptr;
+					const auto light_def = (!is_post_spritelight(elem) && elem->visualCount) ? visual_at(elem, 0).lightDef : nullptr;
 					const auto name = light_def && light_def->name && *light_def->name ? light_def->name : "light_fx_default";
 
 					allocate_assets(list, 1, *build.allocator)->lightDef = name_reference<target::GfxLightDef>(name, *build.allocator);
@@ -454,7 +493,7 @@ namespace zonetool::h1
 
 				void add_init_omni_light_module(emitter_build& build)
 				{
-					if (build.elem->elemType != FX_ELEM_TYPE_OMNI_LIGHT)
+					if (build.elem->elemType != FX_ELEM_TYPE_OMNI_LIGHT && !is_post_spritelight(build.elem))
 					{
 						return;
 					}
@@ -556,7 +595,7 @@ namespace zonetool::h1
 				void add_init_oriented_sprite_module(emitter_build& build)
 				{
 					const auto elem = build.elem;
-					if (elem->elemType != FX_ELEM_TYPE_SPRITE_ORIENTED)
+					if (elem->elemType != FX_ELEM_TYPE_SPRITE_ORIENTED || is_post_spritelight(elem))
 					{
 						return;
 					}
@@ -880,6 +919,11 @@ namespace zonetool::h1
 					{
 						axes[0] = size_channel::width;
 						axes[1] = size_channel::height;
+					}
+					else if (is_post_spritelight(elem))
+					{
+						axes[0] = size_channel::width;
+						axes[1] = size_channel::scale;
 					}
 					else
 					{
@@ -1314,9 +1358,11 @@ namespace zonetool::h1
 					emitter->stateDefs = build.allocator->allocate<target::ParticleStateDef>();
 
 					const auto state = emitter->stateDefs;
-					state->elementType = is_sprite_atlas_tail(elem)
-						? target::PARTICLE_ELEMENT_TYPE_BILLBOARD_SPRITE
-						: convert_elem_type(elem->elemType);
+					state->elementType = is_post_spritelight(elem)
+						? target::PARTICLE_ELEMENT_TYPE_LIGHT_OMNI
+						: (is_sprite_atlas_tail(elem)
+							? target::PARTICLE_ELEMENT_TYPE_BILLBOARD_SPRITE
+							: convert_elem_type(elem->elemType));
 					state->moduleGroupDefs = build.allocator->allocate_array<target::ParticleModuleGroupDef>(target::PARTICLE_MODULE_GROUP_COUNT);
 
 					add_init_spawn_module(build);

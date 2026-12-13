@@ -746,7 +746,8 @@ namespace zonetool::iw7
 				}
 
 				void emit_preorder_tree_section(byte_buffer& buf, const int first_leaf,
-					const int leaf_count, const std::vector<aabb>& leaf_boxes, const aabb& parent)
+					const int leaf_count, std::vector<int>& leaf_nodes,
+					const std::vector<aabb>& leaf_boxes, const aabb& parent)
 				{
 					aabb box{};
 					box.reset();
@@ -760,7 +761,9 @@ namespace zonetool::iw7
 
 					if (leaf_count <= 1)
 					{
-						// A section leaf's data byte is (primitiveIndex << 1): bit 0 clear marks the leaf.
+						const auto self = static_cast<int>(buf.size() / 4);
+						leaf_nodes[first_leaf] = self;
+
 						if (first_leaf > 0x7F)
 						{
 							ZONETOOL_ERROR("havok: section BVH leaf primitive index %d does "
@@ -779,7 +782,6 @@ namespace zonetool::iw7
 
 					if (right_offset > 0xFE)
 					{
-						// split_into_sections keeps sections small enough for one byte.
 						ZONETOOL_ERROR("havok: section BVH right-child offset %d exceeds the "
 							"8-bit field", right_offset);
 					}
@@ -787,8 +789,8 @@ namespace zonetool::iw7
 					buf.write(xyz, sizeof(xyz));
 					buf.write<std::uint8_t>(static_cast<std::uint8_t>((right_offset & 0xFE) | 1));
 
-					emit_preorder_tree_section(buf, first_leaf, left_count, leaf_boxes, decoded);
-					emit_preorder_tree_section(buf, first_leaf + left_count, right_count,
+					emit_preorder_tree_section(buf, first_leaf, left_count, leaf_nodes, leaf_boxes, decoded);
+					emit_preorder_tree_section(buf, first_leaf + left_count, right_count, leaf_nodes,
 						leaf_boxes, decoded);
 				}
 
@@ -1096,6 +1098,7 @@ namespace zonetool::iw7
 						section_boxes, world_box);
 
 					out.section_nodes.resize(sections.size());
+					std::vector<std::vector<int>> section_prim_leaf_nodes(sections.size());
 					for (auto i = 0u; i < sections.size(); i++)
 					{
 						const auto& section = sections[i];
@@ -1130,9 +1133,10 @@ namespace zonetool::iw7
 							}
 						}
 
+						section_prim_leaf_nodes[i].assign(section.primitives.size(), 0);
 						emit_preorder_tree_section(out.section_nodes[i], 0,
 							static_cast<int>(section.primitives.size()),
-							prim_boxes, section_boxes[i]);
+							section_prim_leaf_nodes[i], prim_boxes, section_boxes[i]);
 					}
 
 					out.section_first_prim.resize(sections.size());
@@ -1146,8 +1150,16 @@ namespace zonetool::iw7
 						const auto& section = sections[i];
 
 						out.section_first_prim[i] = static_cast<int>(out.primitives.size() / SIZEOF_PRIMITIVE);
-						for (const auto& prim : section.primitives)
+						for (auto p = 0u; p < section.primitives.size(); p++)
 						{
+							auto prim = section.primitives[p];
+							if (section.custom_index[p] >= 0)
+							{
+								const auto leaf = static_cast<std::uint8_t>(section_prim_leaf_nodes[i][p]);
+								prim[1] = leaf;
+								prim[2] = leaf;
+								prim[3] = leaf;
+							}
 							out.primitives.write(prim.data(), 4);
 						}
 

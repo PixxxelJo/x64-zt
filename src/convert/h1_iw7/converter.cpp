@@ -61,6 +61,7 @@ namespace zonetool::convert::h1_iw7
 			std::string lightsets_hdr_text;
 		};
 
+		std::mutex g_vision_mutex;
 		std::unordered_map<std::string, vision_cache_entry> g_vision_cache;
 		float g_sky_intensity = 4.0f;
 		std::string g_sky_image_name;
@@ -147,12 +148,33 @@ namespace zonetool::convert::h1_iw7
 			set_key("lmhLowBalance", "0 0 0");
 			set_key("lmhMidBalance", "0 0 0");
 			set_key("lmhHighBalance", "0 0 0");
+			constexpr float min_iw7_sky_intensity = 0.05f;
 			constexpr float max_iw7_sky_intensity = 10.0f;
-			const float sky_scale = std::max(g_sky_intensity, max_iw7_sky_intensity) / max_iw7_sky_intensity;
-			set_key("r_hdrSkyIntensity", std::format("{}", std::min(g_sky_intensity, max_iw7_sky_intensity)));
+			set_key("r_hdrSkyIntensity", std::format("{}", std::clamp(g_sky_intensity, min_iw7_sky_intensity, max_iw7_sky_intensity)));
 			set_key("tonemapExposure", "10");
-			set_key("tonemapMaxExposure", "10");
+			set_key("tonemapMaxExposure", "-10");
+			set_key("tonemapExposureAdjust", "0");
 			set_key("veilStrength", "0.05");
+
+			std::unordered_map<std::string, std::string> parsed_lightset;
+			if (!entry.lightsets_hdr_text.empty())
+			{
+				std::istringstream ss(entry.lightsets_hdr_text);
+				std::string line;
+				while (std::getline(ss, line))
+				{
+					if (!line.empty() && line.back() == '\r') line.pop_back();
+					const auto comma = line.find(',');
+					if (comma == std::string::npos || comma + 1 == line.size())
+					{
+						continue;
+					}
+
+					const auto key = utils::string::to_lower(line.substr(0, comma));
+					const auto val = line.substr(comma + 1);
+					parsed_lightset[key] = val;
+				}
+			}
 
 			if (!entry.fog_hdr_text.empty())
 			{
@@ -173,23 +195,107 @@ namespace zonetool::convert::h1_iw7
 					out = std::format("{} {} {}", m[1].str(), m[2].str(), m[3].str());
 					return true;
 				};
+				auto h1_fog_ev_to_linear = [](const float ev) -> float
+				{
+					if (ev == -8.0f)
+					{
+						return 1.0f;
+					}
+					return std::clamp(std::exp2(ev - 2.84f) * 0.001f, 0.0f, 69.0f);
+				};
 				float v = 0.0f;
 				std::string vec;
-				if (find_num("startDist", v))
+				float atmos_enabled = 0.0f;
+				if (find_num("atmosFogEnabled", atmos_enabled) && atmos_enabled > 0.5f)
 				{
-					set_key("fogStartDist", std::format("{}", v));
+					float start_dist = 1000.0f;
+					find_num("atmosFogStartDistance", start_dist);
+					float half_dist = 2000.0f;
+					find_num("atmosFogHalfPlaneDistance", half_dist);
+					float haze_strength = 0.5f;
+					find_num("atmosFogHazeStrength", haze_strength);
+					float extinction = 0.5f;
+					find_num("atmosFogExtinctionStrength", extinction);
+					float height_fog = 0.0f;
+					find_num("atmosFogHeightFogEnabled", height_fog);
+
+					float mid_ev = 7.823f;
+					if (const auto it = parsed_lightset.find("tonemapmidev"); it != parsed_lightset.end())
+					{
+						mid_ev = std::strtof(it->second.c_str(), nullptr);
+					}
+					const float mid_linear = std::exp2(mid_ev - 2.84f) * 0.001f;
+					const float fog_intensity = std::clamp(mid_linear * std::clamp(haze_strength, 0.1f, 1.0f), 0.0f, 69.0f);
+					const float fog_density = height_fog > 0.5f
+						? std::clamp(std::max(half_dist * 12.0f, 6000.0f), 1.0f, 70000.0f)
+						: std::clamp(std::max(half_dist * 4.0f, 2000.0f), 1.0f, 70000.0f);
+					const float fog_opacity = std::clamp(extinction * std::clamp(haze_strength, 0.1f, 1.0f) * (height_fog > 0.5f ? 0.4f : 0.8f), 0.0f, 0.5f);
+
+					set_key("fogStartDist", std::format("{}", std::clamp(start_dist, 0.0f, 20000.0f)));
+					set_key("fogDensity", std::format("{}", fog_density));
+					set_key("fogMaxOpacity", std::format("{}", fog_opacity));
+					set_key("fogColorIntensity", std::format("{}", fog_intensity));
+					if (find_vec3("atmosFogHazeColor", vec))
+					{
+						set_key("fogColor", vec);
+					}
+					set_key("fogSunColorIntensity", "0");
+					if (find_vec3("atmosFogSunFogColor", vec))
+					{
+						set_key("fogSunColor", vec);
+					}
+					if (find_vec3("atmosFogSunDirection", vec))
+					{
+						set_key("fogSunDir", vec);
+					}
 				}
-				if (find_num("halfwayDist", v) && v > 0.0f)
+				else
 				{
-					set_key("fogDensity", std::format("{}", std::clamp(v, 1.0f, 70000.0f)));
-				}
-				if (find_num("maxOpacity", v))
-				{
-					set_key("fogMaxOpacity", std::format("{}", std::clamp(v, 0.0f, 1.0f)));
-				}
-				if (find_num("HDRColorIntensity", v) && v > 0.0f)
-				{
-					set_key("fogColorIntensity", std::format("{}", v / std::max(1.0f, sky_scale * 0.5f)));
+					if (find_num("startDist", v))
+					{
+						set_key("fogStartDist", std::format("{}", std::clamp(v, 0.0f, 20000.0f)));
+					}
+					if (find_num("halfwayDist", v) && v > 0.0f)
+					{
+						set_key("fogDensity", std::format("{}", std::clamp(v, 1.0f, 70000.0f)));
+					}
+					if (find_num("maxOpacity", v))
+					{
+						set_key("fogMaxOpacity", std::format("{}", std::clamp(v, 0.0f, 1.0f)));
+					}
+					if (find_num("HDRColorIntensity", v))
+					{
+						set_key("fogColorIntensity", std::format("{}", h1_fog_ev_to_linear(v)));
+					}
+					float sun_fog_enabled = 0.0f;
+					if (find_num("sunFogEnabled", sun_fog_enabled) && sun_fog_enabled > 0.5f)
+					{
+						float sr = 1.0f, sg = 1.0f, sb = 1.0f;
+						if (find_num("sunRed", sr) && find_num("sunGreen", sg) && find_num("sunBlue", sb))
+						{
+							set_key("fogSunColor", std::format("{} {} {}", sr, sg, sb));
+						}
+						if (find_num("HDRSunColorIntensity", v))
+						{
+							set_key("fogSunColorIntensity", std::format("{}", h1_fog_ev_to_linear(v)));
+						}
+						if (find_vec3("sunDir", vec))
+						{
+							set_key("fogSunDir", vec);
+						}
+						if (find_num("sunBeginFadeAngle", v))
+						{
+							set_key("fogSunBeginFadeAngle", std::format("{}", v));
+						}
+						if (find_num("sunEndFadeAngle", v))
+						{
+							set_key("fogSunEndFadeAngle", std::format("{}", v));
+						}
+					}
+					else
+					{
+						set_key("fogSunColorIntensity", "0");
+					}
 				}
 				if (find_num("skyFogIntensity", v))
 				{
@@ -203,23 +309,28 @@ namespace zonetool::convert::h1_iw7
 				{
 					set_key("fogSkyMaxAngle", std::format("{}", v));
 				}
-				if (find_vec3("atmosFogSunFogColor", vec))
-				{
-					set_key("fogSunColor", vec);
-				}
-				if (find_vec3("atmosFogSunDirection", vec))
-				{
-					set_key("fogSunDir", vec);
-				}
 			}
 
-			if (!entry.lightsets_hdr_text.empty())
+			set_key("tonemapBlackPoint", "0");
+			set_key("tonemapAutoExposureAdjustCurve", "1");
+			if (!parsed_lightset.empty())
 			{
 				const std::unordered_map<std::string, std::string> lightset_keys =
 				{
 					{"tonemap", "tonemapMode"},
 					{"tonemapauto", "tonemapAuto"},
+					{"tonemapautoexposureadjust", "tonemapAutoExposureAdjust"},
+					{"tonemapexposureadjust", "tonemapExposureAdjust"},
+					{"tonemapmaxexposure", "tonemapMaxExposure"},
 					{"tonemapadaptspeed", "tonemapAdaptSpeed"},
+					{"tonemapdarkev", "tonemapDarkEv"},
+					{"tonemapmidev", "tonemapMidEv"},
+					{"tonemaplightev", "tonemapLightEv"},
+					{"tonemapdarkexposureadjust", "tonemapDarkExposureAdjust"},
+					{"tonemapmidexposureadjust", "tonemapMidExposureAdjust"},
+					{"tonemaplightexposureadjust", "tonemapLightExposureAdjust"},
+					{"tonemapminexposureadjust", "tonemapMinExposureAdjust"},
+					{"tonemapmaxexposureadjust", "tonemapMaxExposureAdjust"},
 					{"tonemapwhite", "tonemapWhitePoint"},
 					{"tonemapshoulder", "tonemapShoulder"},
 					{"tonemapcrossover", "tonemapCrossover"},
@@ -227,38 +338,29 @@ namespace zonetool::convert::h1_iw7
 					{"veilstrength", "veilStrength"},
 				};
 
-				std::istringstream ss(entry.lightsets_hdr_text);
-				std::string line;
-				while (std::getline(ss, line))
+				for (const auto& [key, val] : parsed_lightset)
 				{
-					if (!line.empty() && line.back() == '\r') line.pop_back();
-					const auto comma = line.find(',');
-					if (comma == std::string::npos || comma + 1 == line.size())
+					if (key == "tonemaplockautoexposureadjust")
 					{
+						const int locked = std::atoi(val.c_str());
+						set_key("tonemapAutoExposureAdjustCurve", locked ? "0" : "1");
 						continue;
 					}
-
-					const auto key = utils::string::to_lower(line.substr(0, comma));
-					const auto val = line.substr(comma + 1);
+					if (key == "tonemapexposure")
+					{
+						const float ev = std::strtof(val.c_str(), nullptr);
+						if (ev >= 0.0f)
+						{
+							set_key("tonemapExposure", val);
+						}
+						continue;
+					}
 					if (const auto target = lightset_keys.find(key); target != lightset_keys.end())
 					{
 						set_key(target->second, val);
 					}
 				}
 			}
-
-			set_key("tonemapBlackPoint", "0");
-			set_key("tonemapAutoExposureAdjustCurve", "1");
-			set_key("tonemapDarkEv", "9");
-			set_key("tonemapMidEv", "11");
-			set_key("tonemapLightEv", "14");
-			set_key("tonemapDarkExposureAdjust", "0");
-			set_key("tonemapMidExposureAdjust", "-0.25");
-			set_key("tonemapLightExposureAdjust", "0.5");
-			set_key("tonemapMinExposureAdjust", "-1");
-			set_key("tonemapMaxExposureAdjust", "0.75");
-			set_key("tonemapMaxExposure", "10");
-			set_key("tonemapExposure", "10");
 
 			zonetool::filesystem::file wf(entry.vision_name);
 			wf.open("wb");
@@ -1043,6 +1145,7 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 					if (material->techniqueSet && material->techniqueSet->name
 						&& std::string_view(material->techniqueSet->name).starts_with("wc_sky") && material->constantCount == 1)
 					{
+						std::lock_guard vision_lock(g_vision_mutex);
 						g_sky_intensity = material->constantTable[0].literal[0];
 						target::particle_system::set_sky_intensity(g_sky_intensity);
 						if (material->textureCount >= 1 && material->textureTable && material->textureTable[0].u.image
@@ -1121,6 +1224,7 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 				if (name.starts_with("vision/") && name.ends_with(".vision"))
 				{
 					const auto map = map_from_path(name, "vision/", ".vision");
+					std::lock_guard vision_lock(g_vision_mutex);
 					auto& entry = g_vision_cache[map];
 					entry.vision_name = name;
 					entry.vision_text = rawfile_text(rawfile);
@@ -1129,6 +1233,7 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 				}
 				if (const auto map = map_from_path(name, "maps/createart/", "_fog_hdr.gsc"); !map.empty())
 				{
+					std::lock_guard vision_lock(g_vision_mutex);
 					auto& entry = g_vision_cache[map];
 					entry.fog_hdr_text = rawfile_text(rawfile);
 					flush_h1_vision(entry);
@@ -1160,6 +1265,7 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 							}
 							csv.push_back('\n');
 						}
+						std::lock_guard vision_lock(g_vision_mutex);
 						auto& entry = g_vision_cache[map];
 						entry.lightsets_hdr_text = std::move(csv);
 						flush_h1_vision(entry);
@@ -1290,6 +1396,14 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 			namespace source = zonetool::h1;
 			namespace target = zonetool::h1::converter::iw7;
 			zonetool::timing::accumulator finish_acc;
+
+			{
+				std::lock_guard vision_lock(g_vision_mutex);
+				for (const auto& [map, entry] : g_vision_cache)
+				{
+					flush_h1_vision(entry);
+				}
+			}
 
 			if (g_sky_intensity > 10.0f && !g_sky_image_name.empty())
 			{

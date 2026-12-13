@@ -291,11 +291,11 @@ namespace zonetool::h1
 					const float sky_avg = avg_channel(new_asset->lightGrid.skyLightGridColors.rgb);
 					ZONETOOL_INFO("GfxWorld \"%s\": lightGrid default avg=%.4f, sky avg=%.4f", asset->name, default_avg, sky_avg);
 
-					if (default_avg > 0.01f)
+					if (default_avg > 1e-6f)
 					{
 						lightgrid_probes::project_sh(new_asset->lightGrid.defaultLightGridColors.rgb, lightgrid_sh::grid_basis_dirs, 56, 1.0f, fallback_sh);
 					}
-					else if (sky_avg > 0.01f)
+					else if (sky_avg > 1e-6f)
 					{
 						lightgrid_probes::project_sh(new_asset->lightGrid.skyLightGridColors.rgb, lightgrid_sh::grid_basis_dirs, 56, 1.0f, fallback_sh);
 					}
@@ -1130,8 +1130,8 @@ namespace zonetool::h1
 							const auto* p = src_h + (static_cast<std::size_t>(y) * w + x) * 4;
 							for (int c = 0; c < 3; c++)
 							{
-								const float v = std::max(0.0f, half_float::half_to_float(p[c]));
-								texels[t][c] = builder::bc6h_float_to_half(v);
+								const std::uint16_t hv = p[c];
+								texels[t][c] = ((hv & 0x8000u) != 0 || (hv & 0x7C00u) == 0x7C00u) ? static_cast<std::uint16_t>(0) : hv;
 							}
 						}
 						builder::bc6h_encode_block(texels, out);
@@ -1226,6 +1226,36 @@ namespace zonetool::h1
 					return false;
 				}
 
+				bool is_lightmapped_surface_ts(const std::string_view ts)
+				{
+					return (ts.starts_with("ml_") || ts.starts_with("mlc_"))
+						&& ts != "ml_shadowcaster"
+						&& ts.find("_ndw") == std::string_view::npos
+						&& ts.find("_b0") == std::string_view::npos
+						&& ts.find("_ba0") == std::string_view::npos
+						&& ts.find("_im") == std::string_view::npos
+						&& ts.find("_misv") == std::string_view::npos
+						&& ts.find("unlit") == std::string_view::npos;
+				}
+
+				bool has_lightmapped_surface(const XModel* model)
+				{
+					if (!model || !model->materialHandles || model->numsurfs == 0)
+					{
+						return false;
+					}
+					for (auto i = 0; i < model->numsurfs; i++)
+					{
+						const auto* material = model->materialHandles[i];
+						if (material && material->techniqueSet && material->techniqueSet->name
+							&& is_lightmapped_surface_ts(material->techniqueSet->name))
+						{
+							return true;
+						}
+					}
+					return false;
+				}
+
 				bool is_lightmapped_model(const XModel* model)
 				{
 					if (!model || !model->materialHandles || model->numsurfs == 0)
@@ -1245,12 +1275,7 @@ namespace zonetool::h1
 						{
 							continue;
 						}
-						if ((!ts.starts_with("ml_") && !ts.starts_with("mlc_"))
-							|| ts.find("_ndw") != std::string_view::npos
-							|| ts.find("_b0") != std::string_view::npos
-							|| ts.find("_ba0") != std::string_view::npos
-							|| ts.find("_im") != std::string_view::npos
-							|| ts.find("unlit") != std::string_view::npos)
+						if (!is_lightmapped_surface_ts(ts))
 						{
 							return false;
 						}
@@ -1284,6 +1309,7 @@ namespace zonetool::h1
 							|| ts.find("_ba0") != std::string_view::npos
 							|| ts.find("_im") != std::string_view::npos
 							|| ts.find("_t0") != std::string_view::npos
+							|| ts.find("_misv") != std::string_view::npos
 							|| ts.find("unlit") != std::string_view::npos)
 						{
 							return false;
@@ -1334,8 +1360,114 @@ namespace zonetool::h1
 				}
 			}
 
-			zonetool::iw7::GfxImage* generate_reflection_probe_array_image(GfxWorldDraw* draw, utils::memory::allocator& allocator)
+			float sample_h1_lightgrid_luminance(const GfxWorld* asset, const float* position, const float default_lum)
 			{
+				const auto& src_grid = asset->lightGrid;
+				const auto& src_tree = src_grid.tree[0];
+				if (!position || src_tree.nodeCount == 0 || !src_tree.p_nodeTable || !src_tree.p_leafTable
+					|| !src_grid.paletteBitstream || !src_grid.paletteEntryAddress || src_grid.paletteEntryCount == 0)
+				{
+					return default_lum;
+				}
+
+				lightgrid_tree::tree_view view{};
+				view.max_depth = src_tree.maxDepth;
+				view.node_count = src_tree.nodeCount;
+				view.coord_min_grid_space = src_tree.coordMinGridSpace;
+				view.coord_max_grid_space = src_tree.coordMaxGridSpace;
+				view.default_color_index_bit_count = src_tree.defaultColorIndexBitCount;
+				view.default_light_index_bit_count = src_tree.defaultLightIndexBitCount;
+				view.node_table = src_tree.p_nodeTable;
+				view.leaf_table_size = src_tree.leafTableSize;
+				view.leaf_table = src_tree.p_leafTable;
+				view.size_bits = lightgrid_tree::leaf_size_bits::h1;
+
+				const lightgrid_sh::encoder_config cfg{
+					static_cast<std::int8_t>(src_grid.rangeExponent8BitsEncoding),
+					static_cast<std::int8_t>(src_grid.rangeExponent12BitsEncoding),
+					static_cast<std::int8_t>(src_grid.rangeExponent16BitsEncoding),
+				};
+
+				const auto gx = static_cast<int>(std::floor(position[0] / 32.0f)) + 4096;
+				const auto gy = static_cast<int>(std::floor(position[1] / 32.0f)) + 4096;
+				const auto gz = static_cast<int>(std::floor(position[2] / 64.0f)) + 2048;
+
+				const auto eval_cell = [&](const int cx, const int cy, const int cz, float& out_lum) -> bool
+				{
+					if (cx < 0 || cy < 0 || cz < 0 || cx > 0xFFFF || cy > 0xFFFF || cz > 0xFFFF)
+					{
+						return false;
+					}
+					const unsigned short pos[3] = {
+						static_cast<unsigned short>(cx),
+						static_cast<unsigned short>(cy),
+						static_cast<unsigned short>(cz)
+					};
+					lightgrid_tree::raw_result res{};
+					if (!lightgrid_tree::lookup(view, pos, res))
+					{
+						return false;
+					}
+					if (res.color_index >= src_grid.paletteEntryCount || res.color_index == src_grid.missingGridColorIndex)
+					{
+						return false;
+					}
+					const int addr = src_grid.paletteEntryAddress[res.color_index];
+					if (addr < 0 || static_cast<unsigned int>(addr) >= src_grid.paletteBitstreamSize)
+					{
+						return false;
+					}
+					float bins[56][3]{};
+					lightgrid_sh::sh_coeffs sh{};
+					lightgrid_sh::decode_entry(cfg, src_grid.paletteBitstream + addr, sh);
+					lightgrid_sh::sh_to_hdr_colors(sh, bins);
+					double sum = 0.0;
+					for (unsigned int j = 0; j < 56; j++)
+					{
+						sum += 0.299 * bins[j][0] + 0.587 * bins[j][1] + 0.114 * bins[j][2];
+					}
+					const float lum = static_cast<float>(sum / 56.0);
+					if (!(lum > 0.0f) || !std::isfinite(lum))
+					{
+						return false;
+					}
+					out_lum = lum;
+					return true;
+				};
+
+				float lum = 0.0f;
+				if (eval_cell(gx, gy, gz, lum))
+				{
+					return lum;
+				}
+
+				int best_dist = 0x7FFFFFFF;
+				float best_lum = default_lum;
+				for (int dz = -2; dz <= 2; dz++)
+				{
+					for (int dy = -2; dy <= 2; dy++)
+					{
+						for (int dx = -2; dx <= 2; dx++)
+						{
+							const int d2 = dx * dx + dy * dy + dz * dz;
+							if (d2 >= best_dist)
+							{
+								continue;
+							}
+							if (eval_cell(gx + dx, gy + dy, gz + dz, lum))
+							{
+								best_dist = d2;
+								best_lum = lum;
+							}
+						}
+					}
+				}
+				return best_lum;
+			}
+
+			zonetool::iw7::GfxImage* generate_reflection_probe_array_image(const GfxWorld* asset, utils::memory::allocator& allocator)
+			{
+				const auto* draw = &asset->draw;
 				constexpr unsigned int first_probe = 1;
 				if (draw->reflectionProbeCount <= first_probe || !draw->reflectionProbes)
 				{
@@ -1364,6 +1496,18 @@ namespace zonetool::h1
 					}
 				}
 
+				double default_sum = 0.0;
+				for (unsigned int j = 0; j < 56; j++)
+				{
+					const float r = half_float::half_to_float(asset->lightGrid.defaultLightGridColors.rgb[j][0]);
+					const float g = half_float::half_to_float(asset->lightGrid.defaultLightGridColors.rgb[j][1]);
+					const float b = half_float::half_to_float(asset->lightGrid.defaultLightGridColors.rgb[j][2]);
+					default_sum += 0.299 * r + 0.587 * g + 0.114 * b;
+				}
+				const float default_lum = (default_sum > 1e-7 && std::isfinite(default_sum))
+					? static_cast<float>(default_sum / 56.0)
+					: 1.0f;
+
 				namespace builder = zonetool::iw7::level_builder;
 
 				unsigned int face_bytes = 0;
@@ -1378,7 +1522,11 @@ namespace zonetool::h1
 
 				for (auto probe_index = 0u; probe_index < probe_count; probe_index++)
 				{
-					const auto* probe = draw->reflectionProbes[first_probe + probe_index];
+					const auto src_idx = first_probe + probe_index;
+					const auto* probe = draw->reflectionProbes[src_idx];
+					const float* origin = draw->reflectionProbeOrigins ? draw->reflectionProbeOrigins[src_idx].origin : nullptr;
+					const float irrad_scale = sample_h1_lightgrid_luminance(asset, origin, default_lum);
+					ZONETOOL_INFO("reflection probe %u: irrad_scale=%.6f", src_idx, irrad_scale);
 					const auto* source = probe->pixelData;
 					for (auto face = 0u; face < 6; face++)
 					{
@@ -1399,7 +1547,7 @@ namespace zonetool::h1
 							if (FAILED(hr))
 							{
 								ZONETOOL_WARNING("reflection probe %u: convert from format %u failed (0x%08X)",
-									first_probe + probe_index, static_cast<unsigned int>(probe->imageFormat), static_cast<unsigned int>(hr));
+									src_idx, static_cast<unsigned int>(probe->imageFormat), static_cast<unsigned int>(hr));
 								return nullptr;
 							}
 
@@ -1417,7 +1565,7 @@ namespace zonetool::h1
 										const auto* pixel = rgba + (static_cast<std::size_t>(y) * level_width + x) * 4;
 										for (auto c = 0; c < 3; c++)
 										{
-											texels[t][c] = builder::bc6h_float_to_half(pixel[c]);
+											texels[t][c] = builder::bc6h_float_to_half(pixel[c] * irrad_scale);
 										}
 									}
 
@@ -1515,7 +1663,7 @@ namespace zonetool::h1
 				}
 
 				assert(asset->draw.reflectionProbeCount);
-				convert_reflection_probes(asset, new_asset, allocator, generate_reflection_probe_array_image(&asset->draw, allocator));
+				convert_reflection_probes(asset, new_asset, allocator, generate_reflection_probe_array_image(asset, allocator));
 
 				// todo...
 				new_asset->draw.lightmapReindexData;
@@ -1939,10 +2087,11 @@ namespace zonetool::h1
 							zonetool::iw7::STATIC_MODEL_FLAG_LIGHTGRID_LIGHTING));
 
 						const auto* src_lighting = asset->dpvs.smodelLightingInsts ? &asset->dpvs.smodelLightingInsts[i] : nullptr;
-						const bool use_lmap = src_lighting
+						const bool has_valid_lmap = src_lighting
 							&& (src_draw_inst.flags & zonetool::h1::STATIC_MODEL_FLAG_LIGHTMAP_LIGHTING) != 0
 							&& src_lighting->modelLightmapInfo.lightmapIndex < static_cast<unsigned int>(std::max(asset->draw.lightmapCount, 0))
-							&& is_lightmapped_model(src_draw_inst.model);
+							&& has_lightmapped_surface(src_draw_inst.model);
+						const bool use_lmap = has_valid_lmap && is_lightmapped_model(src_draw_inst.model);
 						const bool use_vlit = !use_lmap && src_lighting
 							&& (src_draw_inst.flags & zonetool::h1::STATIC_MODEL_FLAG_VERTEXLIT_LIGHTING) != 0
 							&& src_lighting->vertexLightingInfo.numLightingValues > 0
@@ -1957,13 +2106,17 @@ namespace zonetool::h1
 						new_asset->dpvs.smodelDrawInsts[i].vertexLightingInfo.numLightingValues = 0;
 						new_asset->dpvs.smodelDrawInsts[i].vertexLightingInfo.lightingValues = nullptr;
 
-						if (use_lmap)
+						if (has_valid_lmap)
 						{
 							new_asset->dpvs.smodelDrawInsts[i].modelLightmapInfo.offset[0] = src_lighting->modelLightmapInfo.offset[0];
 							new_asset->dpvs.smodelDrawInsts[i].modelLightmapInfo.offset[1] = src_lighting->modelLightmapInfo.offset[1];
 							new_asset->dpvs.smodelDrawInsts[i].modelLightmapInfo.scale[0] = src_lighting->modelLightmapInfo.scale[0];
 							new_asset->dpvs.smodelDrawInsts[i].modelLightmapInfo.scale[1] = src_lighting->modelLightmapInfo.scale[1];
 							new_asset->dpvs.smodelDrawInsts[i].modelLightmapInfo.lightmapIndex = static_cast<int>(src_lighting->modelLightmapInfo.lightmapIndex);
+						}
+
+						if (use_lmap)
+						{
 							sm_flags |= zonetool::iw7::STATIC_MODEL_FLAG_LIGHTMAP_LIGHTING;
 							sm_lmap++;
 						}
@@ -2344,10 +2497,47 @@ namespace zonetool::h1
 						const unsigned int by = sec_h / 4;
 						const unsigned int bc6_size = bx * by * 16;
 						auto* pixels = allocator.allocate_array<unsigned char>(bc6_size);
+						float nolm_scale = 1.0f;
+						if (asset->draw.lightmapCount > 0 && asset->draw.lightmaps && asset->draw.lightmaps[0].secondary
+							&& asset->draw.lightmaps[0].secondary->pixelData
+							&& asset->draw.lightmaps[0].secondary->imageFormat == DXGI_FORMAT_R16G16B16A16_FLOAT)
+						{
+							const auto* lm0 = asset->draw.lightmaps[0].secondary;
+							const auto* src_h = reinterpret_cast<const std::uint16_t*>(lm0->pixelData);
+							const std::size_t half_texels = static_cast<std::size_t>(lm0->width) * (lm0->height / 2);
+							const std::size_t step = std::max<std::size_t>(1, half_texels / 8192);
+							float max_top = 0.0f;
+							double sum_top = 0.0;
+							std::size_t nz_top = 0;
+							for (std::size_t i = 0; i < half_texels; i += step)
+							{
+								const auto* p = src_h + i * 4;
+								const float lum = (std::max(0.0f, half_float::half_to_float(p[0]))
+									+ std::max(0.0f, half_float::half_to_float(p[1]))
+									+ std::max(0.0f, half_float::half_to_float(p[2]))) / 3.0f;
+								if (lum > 0.0f)
+								{
+									sum_top += lum;
+									nz_top++;
+									max_top = std::max(max_top, lum);
+								}
+							}
+							if (nz_top > 0 && max_top < 0.05f)
+							{
+								const float mean_top = static_cast<float>(sum_top / static_cast<double>(nz_top));
+								nolm_scale = std::clamp(mean_top / 0.55f, 0.0001f, 1.0f);
+							}
+						}
 						std::uint16_t top_texels[16][3]{};
 						std::uint16_t bot_texels[16][3]{};
-						const std::uint16_t top_rgb[3] = {builder::bc6h_float_to_half(0.55f), builder::bc6h_float_to_half(0.55f), builder::bc6h_float_to_half(0.58f)};
-						const std::uint16_t bot_rgb[3] = {builder::bc6h_float_to_half(1.80f), builder::bc6h_float_to_half(1.80f), builder::bc6h_float_to_half(1.90f)};
+						const std::uint16_t top_rgb[3] = {
+							builder::bc6h_float_to_half(0.55f * nolm_scale),
+							builder::bc6h_float_to_half(0.55f * nolm_scale),
+							builder::bc6h_float_to_half(0.58f * nolm_scale)};
+						const std::uint16_t bot_rgb[3] = {
+							builder::bc6h_float_to_half(1.80f * nolm_scale),
+							builder::bc6h_float_to_half(1.80f * nolm_scale),
+							builder::bc6h_float_to_half(1.90f * nolm_scale)};
 						for (int t = 0; t < 16; t++)
 						{
 							for (int c = 0; c < 3; c++)

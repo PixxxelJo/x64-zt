@@ -360,9 +360,9 @@ namespace zonetool::h1
 				const __m256i lo = _mm256_cvtepu8_epi32(v);
 				const __m256i hi = _mm256_cvtepu8_epi32(_mm_srli_si128(v, 8));
 				const __m256i qlo = _mm256_min_epi32(v7, _mm256_max_epi32(v0,
-					_mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(lo, va1), vscale), vhalf), 16)));
+					_mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(lo, va1), vscale), vhalf), 16)));
 				const __m256i qhi = _mm256_min_epi32(v7, _mm256_max_epi32(v0,
-					_mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(hi, va1), vscale), vhalf), 16)));
+					_mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(hi, va1), vscale), vhalf), 16)));
 
 				alignas(32) std::uint32_t q_arr[16];
 				_mm256_store_si256(reinterpret_cast<__m256i*>(q_arr), qlo);
@@ -421,9 +421,9 @@ namespace zonetool::h1
 				const __m256i lo = _mm256_cvtepu8_epi32(v);
 				const __m256i hi = _mm256_cvtepu8_epi32(_mm_srli_si128(v, 8));
 				const __m256i qlo = _mm256_min_epi32(v3, _mm256_max_epi32(vzero,
-					_mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(lo, vv1), vscale), vhalf), 16)));
+					_mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(lo, vv1), vscale), vhalf), 16)));
 				const __m256i qhi = _mm256_min_epi32(v3, _mm256_max_epi32(vzero,
-					_mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(hi, vv1), vscale), vhalf), 16)));
+					_mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(hi, vv1), vscale), vhalf), 16)));
 
 				alignas(32) std::uint32_t q_arr[16];
 				_mm256_store_si256(reinterpret_cast<__m256i*>(q_arr), qlo);

@@ -347,6 +347,144 @@ namespace zonetool::h1
 			return converter && asset.type == ASSET_TYPE_MATERIAL && is_weapon_model_zone(zone_name);
 		}
 
+		void dump_assets_batched(const std::vector<const loaded_asset*>& items, const converter* converter,
+			timing::accumulator& asset_acc, const timing::scoped_timer& total_timer)
+		{
+			const bool verbose_timings = utils::flags::has_flag("timings");
+			auto last_progress = timing::clock::now();
+			const auto total_assets = items.size();
+
+			std::vector<const loaded_asset*> image_items;
+			std::vector<const loaded_asset*> material_items;
+			std::vector<const loaded_asset*> comworld_items;
+			std::vector<const loaded_asset*> gfxworld_items;
+			std::vector<const loaded_asset*> xmodel_items;
+			std::vector<const loaded_asset*> xsurf_items;
+			std::vector<const loaded_asset*> other_items;
+			image_items.reserve(total_assets / 4);
+			material_items.reserve(total_assets / 4);
+			xmodel_items.reserve(total_assets / 8);
+			xsurf_items.reserve(total_assets / 4);
+			other_items.reserve(total_assets / 4);
+			for (const auto* asset : items)
+			{
+				if (converter)
+				{
+					if (asset->type == ASSET_TYPE_IMAGE)
+					{
+						image_items.push_back(asset);
+						continue;
+					}
+					if (asset->type == ASSET_TYPE_MATERIAL)
+					{
+						material_items.push_back(asset);
+						continue;
+					}
+					if (asset->type == ASSET_TYPE_COMWORLD)
+					{
+						comworld_items.push_back(asset);
+						continue;
+					}
+					if (asset->type == ASSET_TYPE_GFXWORLD)
+					{
+						gfxworld_items.push_back(asset);
+						continue;
+					}
+					if (asset->type == ASSET_TYPE_XMODEL)
+					{
+						xmodel_items.push_back(asset);
+						continue;
+					}
+					if (asset->type == ASSET_TYPE_XMODEL_SURFS)
+					{
+						xsurf_items.push_back(asset);
+						continue;
+					}
+				}
+				other_items.push_back(asset);
+			}
+
+			const auto run_parallel_type = [&](const std::vector<const loaded_asset*>& list, const char* type_name, const std::size_t grain)
+			{
+				if (list.empty())
+				{
+					return;
+				}
+				const timing::scoped_bucket b(asset_acc, type_name);
+				zonetool::parallel::for_each(list.size(), grain, [&](const std::size_t begin, const std::size_t end)
+				{
+					for (auto i = begin; i < end; i++)
+					{
+						dump_zone_asset(*list[i], converter);
+					}
+				});
+			};
+
+			run_parallel_type(image_items, "image", 1);
+
+			for (const auto* asset : comworld_items)
+			{
+				const timing::scoped_bucket ab(asset_acc, type_to_string(asset->type));
+				dump_zone_asset(*asset, converter);
+			}
+
+			std::exception_ptr gfx_exception;
+			std::thread gfx_thread;
+			if (!gfxworld_items.empty())
+			{
+				gfx_thread = std::thread([&]()
+				{
+					try
+					{
+						for (const auto* asset : gfxworld_items)
+						{
+							const timing::scoped_bucket ab(asset_acc, type_to_string(asset->type));
+							dump_zone_asset(*asset, converter);
+						}
+					}
+					catch (...)
+					{
+						gfx_exception = std::current_exception();
+					}
+				});
+			}
+
+			run_parallel_type(material_items, "material", 1);
+
+			for (std::size_t pos = 0; pos < other_items.size(); pos++)
+			{
+				const auto* asset = other_items[pos];
+				{
+					const timing::scoped_bucket ab(asset_acc, type_to_string(asset->type));
+					dump_zone_asset(*asset, converter);
+				}
+
+				if (verbose_timings)
+				{
+					const auto now = timing::clock::now();
+					if (std::chrono::duration_cast<std::chrono::seconds>(now - last_progress).count() >= 15)
+					{
+						last_progress = now;
+						ZONETOOL_INFO("timing: dumped %zu/%zu other assets (last: %s \"%s\", %.1fs elapsed)",
+							pos + 1, other_items.size(), type_to_string(asset->type),
+							get_asset_name(asset->type, asset->header), total_timer.elapsed_seconds());
+					}
+				}
+			}
+
+			run_parallel_type(xmodel_items, "xmodel", 1);
+			run_parallel_type(xsurf_items, "xmodelsurfs", 4);
+
+			if (gfx_thread.joinable())
+			{
+				gfx_thread.join();
+			}
+			if (gfx_exception)
+			{
+				std::rethrow_exception(gfx_exception);
+			}
+		}
+
 		void prepare_paths(const std::filesystem::path& zone_folder, const std::filesystem::path& zone_path)
 		{
 			filesystem::set_zone_folder(zone_folder);
@@ -415,150 +553,22 @@ namespace zonetool::h1
 			zone = load_zone(zone_path);
 		}
 
-		const bool verbose_timings = utils::flags::has_flag("timings");
-		auto last_progress = timing::clock::now();
 		const auto total_assets = zone->assets.size();
 
 		ZONETOOL_INFO("Dumping %zu assets...", total_assets);
 		{
 			const timing::scoped_bucket dump_loop_b(phase_acc, "dump_assets_loop");
-			std::vector<std::size_t> image_indices;
-			std::vector<std::size_t> material_indices;
-			std::vector<std::size_t> comworld_indices;
-			std::vector<std::size_t> gfxworld_indices;
-			std::vector<std::size_t> xmodel_indices;
-			std::vector<std::size_t> xsurf_indices;
-			std::vector<std::size_t> other_indices;
-			image_indices.reserve(total_assets / 4);
-			material_indices.reserve(total_assets / 4);
-			xmodel_indices.reserve(total_assets / 8);
-			xsurf_indices.reserve(total_assets / 4);
-			other_indices.reserve(total_assets / 4);
-			for (std::size_t idx = 0; idx < total_assets; idx++)
+			std::vector<const loaded_asset*> items;
+			items.reserve(total_assets);
+			for (const auto& asset : zone->assets)
 			{
-				const auto& asset = zone->assets[idx];
 				if ((asset.referenced && !is_dumped_reference(asset, zone->name, techset_zone_headers, converter)) || !is_dumped_type(asset.type))
 				{
 					continue;
 				}
-
-				if (converter)
-				{
-					if (asset.type == ASSET_TYPE_IMAGE)
-					{
-						image_indices.push_back(idx);
-						continue;
-					}
-					if (asset.type == ASSET_TYPE_MATERIAL)
-					{
-						material_indices.push_back(idx);
-						continue;
-					}
-					if (asset.type == ASSET_TYPE_COMWORLD)
-					{
-						comworld_indices.push_back(idx);
-						continue;
-					}
-					if (asset.type == ASSET_TYPE_GFXWORLD)
-					{
-						gfxworld_indices.push_back(idx);
-						continue;
-					}
-					if (asset.type == ASSET_TYPE_XMODEL)
-					{
-						xmodel_indices.push_back(idx);
-						continue;
-					}
-					if (asset.type == ASSET_TYPE_XMODEL_SURFS)
-					{
-						xsurf_indices.push_back(idx);
-						continue;
-					}
-				}
-				other_indices.push_back(idx);
+				items.push_back(&asset);
 			}
-
-			const auto run_parallel_type = [&](const std::vector<std::size_t>& indices, const char* type_name, const std::size_t grain)
-			{
-				if (indices.empty())
-				{
-					return;
-				}
-				const timing::scoped_bucket b(asset_acc, type_name);
-				zonetool::parallel::for_each(indices.size(), grain, [&](const std::size_t begin, const std::size_t end)
-				{
-					for (auto i = begin; i < end; i++)
-					{
-						dump_zone_asset(zone->assets[indices[i]], converter);
-					}
-				});
-			};
-
-			run_parallel_type(image_indices, "image", 1);
-
-			for (const auto idx : comworld_indices)
-			{
-				const auto& asset = zone->assets[idx];
-				const timing::scoped_bucket ab(asset_acc, type_to_string(asset.type));
-				dump_zone_asset(asset, converter);
-			}
-
-			std::exception_ptr gfx_exception;
-			std::thread gfx_thread;
-			if (!gfxworld_indices.empty())
-			{
-				gfx_thread = std::thread([&]()
-				{
-					try
-					{
-						for (const auto idx : gfxworld_indices)
-						{
-							const auto& asset = zone->assets[idx];
-							const timing::scoped_bucket ab(asset_acc, type_to_string(asset.type));
-							dump_zone_asset(asset, converter);
-						}
-					}
-					catch (...)
-					{
-						gfx_exception = std::current_exception();
-					}
-				});
-			}
-
-			run_parallel_type(material_indices, "material", 1);
-
-			for (std::size_t pos = 0; pos < other_indices.size(); pos++)
-			{
-				const auto& asset = zone->assets[other_indices[pos]];
-				{
-					const timing::scoped_bucket ab(asset_acc, type_to_string(asset.type));
-					dump_zone_asset(asset, converter);
-				}
-
-				if (verbose_timings)
-				{
-					const auto now = timing::clock::now();
-					if (std::chrono::duration_cast<std::chrono::seconds>(now - last_progress).count() >= 15)
-					{
-						last_progress = now;
-						ZONETOOL_INFO("timing: dumped %zu/%zu other assets (last: %s \"%s\", %.1fs elapsed)",
-							pos + 1, other_indices.size(), type_to_string(asset.type),
-							get_asset_name(asset.type, asset.header), total_timer.elapsed_seconds());
-					}
-				}
-			}
-
-			run_parallel_type(xmodel_indices, "xmodel", 1);
-			run_parallel_type(xsurf_indices, "xmodelsurfs", 4);
-
-			if (gfx_thread.joinable())
-			{
-				gfx_thread.join();
-			}
-			if (gfx_exception)
-			{
-				std::rethrow_exception(gfx_exception);
-			}
+			dump_assets_batched(items, converter, asset_acc, total_timer);
 		}
 
 		{
@@ -578,21 +588,27 @@ namespace zonetool::h1
 	void dump_map(const std::filesystem::path& zone_folder, const std::string& map, const converter* converter, const bool skip_common)
 	{
 		const auto _ = gsl::finally(db_clear);
+		const timing::scoped_timer total_timer("dump_map");
+		timing::accumulator phase_acc;
+		timing::accumulator asset_acc;
 
 		prepare_paths(zone_folder, map);
 
 		std::vector<std::pair<std::unique_ptr<loaded_zone>, map_zone_dump>> zones;
-		for (const auto& [name, dump] : map_zones(map, converter))
 		{
-			const auto path = game_files::find_zone(name);
-			if (!path)
+			const timing::scoped_bucket b(phase_acc, "load_zones");
+			for (const auto& [name, dump] : map_zones(map, converter))
 			{
-				ZONETOOL_INFO("Zone \"%s\" not found, skipping", name.data());
-				continue;
-			}
+				const auto path = game_files::find_zone(name);
+				if (!path)
+				{
+					ZONETOOL_INFO("Zone \"%s\" not found, skipping", name.data());
+					continue;
+				}
 
-			ZONETOOL_INFO("Loading zone \"%s\"...", name.data());
-			zones.emplace_back(load_zone(*path), skip_common && dump != map_zone_dump::all ? map_zone_dump::none : dump);
+				ZONETOOL_INFO("Loading zone \"%s\"...", name.data());
+				zones.emplace_back(load_zone(*path), skip_common && dump != map_zone_dump::all ? map_zone_dump::none : dump);
+			}
 		}
 
 		const auto references = collect_map_references(zones);
@@ -613,23 +629,36 @@ namespace zonetool::h1
 			}
 		}
 
+		std::vector<const loaded_asset*> items;
 		for (const auto& [zone, dump] : zones)
 		{
 			for (const auto& asset : zone->assets)
 			{
 				if (is_dumped(asset, dump) && map_assets.is_last_copy(asset))
 				{
-					dump_zone_asset(asset, converter);
+					items.push_back(&asset);
 				}
 			}
 		}
 
-		write_asset_csv(map, map_assets.assets, converter);
+		ZONETOOL_INFO("Dumping %zu map assets...", items.size());
+		{
+			const timing::scoped_bucket b(phase_acc, "dump_assets_loop");
+			dump_assets_batched(items, converter, asset_acc, total_timer);
+		}
+
+		{
+			const timing::scoped_bucket b(phase_acc, "write_asset_csv");
+			write_asset_csv(map, map_assets.assets, converter);
+		}
 		if (converter && converter->finish)
 		{
+			const timing::scoped_bucket b(phase_acc, "converter_finish");
 			converter->finish(map);
 		}
-		ZONETOOL_INFO("Map \"%s\" dumped to %s", map.data(), filesystem::get_dump_path().data());
+		phase_acc.print_summary("h1 dump_map phases");
+		asset_acc.print_summary("h1 dump_map by asset type");
+		ZONETOOL_INFO("Map \"%s\" dumped to %s (total %.2fs)", map.data(), filesystem::get_dump_path().data(), total_timer.elapsed_seconds());
 	}
 
 	void dump_asset(const std::filesystem::path& zone_folder, const std::filesystem::path& zone_path, const std::string& type_name,

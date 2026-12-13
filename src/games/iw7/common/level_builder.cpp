@@ -600,9 +600,14 @@ namespace zonetool::iw7
 
 		std::uint16_t bc6h_float_to_half(float value)
 		{
-			if (!(value > 6.104e-5f))
+			if (!(value > 0.0f))
 			{
 				return 0;
+			}
+
+			if (value < 6.103515625e-5f)
+			{
+				return static_cast<std::uint16_t>(std::clamp<int>(static_cast<int>(std::lround(value * 16777216.0f)), 0, 1023));
 			}
 
 			value = std::min(value, 65504.0f);

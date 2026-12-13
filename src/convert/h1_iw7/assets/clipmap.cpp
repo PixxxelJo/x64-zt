@@ -733,7 +733,8 @@ namespace zonetool::h1
 					std::memcpy(new_asset->stages[i].origin, asset->stages[i].origin, sizeof(float[3]));
 					new_asset->stages[i].triggerIndex = asset->stages[i].triggerIndex;
 					new_asset->stages[i].sunPrimaryLightIndex = static_cast<char>(asset->stages[i].sunPrimaryLightIndex);
-					new_asset->stages[i].entityUID = 0x3A83126F;
+					new_asset->stages[i].luminanceScale = asset->stages[i].radiometricScale > 0.0f ? asset->stages[i].radiometricScale : 0.001f;
+					new_asset->stages[i].entityUID = 0;
 				}
 
 				if (new_asset->stageCount > 1)
