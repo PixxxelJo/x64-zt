@@ -197,15 +197,87 @@ namespace zonetool::iw5::converter::iw7
 				set_inverse_time_deltas(data.m_curves, 1);
 			}
 
+			float size_value(const source::FxElemVisualState& state, const size_channel channel)
+			{
+				switch (channel)
+				{
+				case size_channel::width: return state.size[0];
+				case size_channel::height: return state.size[1];
+				case size_channel::scale: return state.scale;
+				default: return 0.0f;
+				}
+			}
+
+			bool size_axes_for_elem(const source::FxElemDef* elem, size_channel (&axes)[3])
+			{
+				axes[0] = size_channel::none;
+				axes[1] = size_channel::none;
+				axes[2] = size_channel::none;
+				switch (elem->elemType)
+				{
+				case source::FX_ELEM_TYPE_SPRITE_BILLBOARD:
+				case source::FX_ELEM_TYPE_SPRITE_ORIENTED:
+				case source::FX_ELEM_TYPE_TAIL:
+				case source::FX_ELEM_TYPE_TRAIL:
+				case source::FX_ELEM_TYPE_CLOUD:
+				case source::FX_ELEM_TYPE_SPARKCLOUD:
+					axes[0] = size_channel::width;
+					axes[1] = size_channel::height;
+					return true;
+				case source::FX_ELEM_TYPE_DECAL:
+					axes[0] = size_channel::width;
+					axes[1] = size_channel::width;
+					return true;
+				case source::FX_ELEM_TYPE_OMNI_LIGHT:
+				case source::FX_ELEM_TYPE_SPOT_LIGHT:
+					axes[0] = size_channel::width;
+					axes[1] = size_channel::scale;
+					return true;
+				case source::FX_ELEM_TYPE_MODEL:
+					axes[0] = size_channel::scale;
+					axes[1] = size_channel::scale;
+					axes[2] = size_channel::scale;
+					return true;
+				default:
+					return false;
+				}
+			}
+
+			bool has_zero_visual_size(const source::FxElemDef* elem)
+			{
+				size_channel axes[3];
+				if (!elem->visSamples.get() || !size_axes_for_elem(elem, axes))
+				{
+					return false;
+				}
+
+				const auto count = point_count(elem->visStateIntervalCount);
+				for (auto axis = 0; axis < 3; axis++)
+				{
+					for (auto i = 0; i < count; i++)
+					{
+						const auto& sample = visual_sample(elem, i);
+						const auto base = size_value(sample.base, axes[axis]);
+						if (base != 0.0f || size_value(sample.amplitude, axes[axis]) != 0.0f)
+						{
+							return false;
+						}
+					}
+				}
+
+				return true;
+			}
+
 			void add_init_attributes_module(emitter_build& build)
 			{
 				auto& data = add_module(build, target::PARTICLE_MODULE_INIT_ATTRIBUTES, &target::ParticleModuleTypeDef::initAttributes);
 
 				data.m_useNonUniformInterpolationForSize = (build.elem->flags & source::FX_ELEM_NONUNIFORM_SCALE) != 0;
+				const auto default_size = has_zero_visual_size(build.elem) ? 0.0f : 10.0f;
 				for (auto i = 0; i < 3; i++)
 				{
-					data.m_sizeMin.v[i] = 10.0f;
-					data.m_sizeMax.v[i] = 10.0f;
+					data.m_sizeMin.v[i] = default_size;
+					data.m_sizeMax.v[i] = default_size;
 				}
 				for (auto i = 0; i < 4; i++)
 				{
@@ -645,52 +717,12 @@ namespace zonetool::iw5::converter::iw7
 				build.state_flags |= target::PARTICLE_STATE_DEF_FLAG_HAS_COLOR;
 			}
 
-			float size_value(const source::FxElemVisualState& state, const size_channel channel)
-			{
-				switch (channel)
-				{
-				case size_channel::width: return state.size[0];
-				case size_channel::height: return state.size[1];
-				case size_channel::scale: return state.scale;
-				default: return 0.0f;
-				}
-			}
-
 			void add_size_module(emitter_build& build)
 			{
 				const auto elem = build.elem;
-				if (!elem->visSamples.get())
+				size_channel axes[3];
+				if (!elem->visSamples.get() || !size_axes_for_elem(elem, axes))
 				{
-					return;
-				}
-
-				size_channel axes[3] = { size_channel::none, size_channel::none, size_channel::none };
-				switch (elem->elemType)
-				{
-				case source::FX_ELEM_TYPE_SPRITE_BILLBOARD:
-				case source::FX_ELEM_TYPE_SPRITE_ORIENTED:
-				case source::FX_ELEM_TYPE_TAIL:
-				case source::FX_ELEM_TYPE_TRAIL:
-				case source::FX_ELEM_TYPE_CLOUD:
-				case source::FX_ELEM_TYPE_SPARKCLOUD:
-					axes[0] = size_channel::width;
-					axes[1] = size_channel::height;
-					break;
-				case source::FX_ELEM_TYPE_DECAL:
-					axes[0] = size_channel::width;
-					axes[1] = size_channel::width;
-					break;
-				case source::FX_ELEM_TYPE_OMNI_LIGHT:
-				case source::FX_ELEM_TYPE_SPOT_LIGHT:
-					axes[0] = size_channel::width;
-					axes[1] = size_channel::scale;
-					break;
-				case source::FX_ELEM_TYPE_MODEL:
-					axes[0] = size_channel::scale;
-					axes[1] = size_channel::scale;
-					axes[2] = size_channel::scale;
-					break;
-				default:
 					return;
 				}
 

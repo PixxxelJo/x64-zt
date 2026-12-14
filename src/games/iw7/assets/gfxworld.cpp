@@ -105,6 +105,8 @@ namespace zonetool::iw7
 						shadow_caster.push_back(surf_idx);
 					else if (Material_IsEmissive(surf_material, zone))
 						emissive.push_back(surf_idx);
+					else if (surf_material->cameraRegion == CAMERA_REGION_NONE_2)
+						shadow_caster.push_back(surf_idx);
 					else
 						opaque.push_back(surf_idx); // this is most likely "missing" material
 				}

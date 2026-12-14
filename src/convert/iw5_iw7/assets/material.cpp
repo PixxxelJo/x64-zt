@@ -306,6 +306,7 @@ namespace zonetool::iw5::converter::iw7
 			{"mc_unlit_replace_lin",                 make_techset_map("mo_unlit_replace_lin", "mo_unlit_replace_lin_ct")},
 			{"mc_unlit_replace_lin_nocast",          make_techset_map("mo_unlit_replace_lin_nocast")},
 			{"mc_unlit_add",						make_techset_map("mo_unlit_add_lin_ndw", "mo_unlit_add_lin_ct_ndw")},
+			{"mc_unlit_add_lin",					make_techset_map("mo_unlit_add_lin_ndw", "mo_unlit_add_lin_ct_ndw")},
 			{"mc_unlit_alphatest",						make_techset_map("mo_unlit_atest_lin_ct", "mo_unlit_atest_lin_ct")},
 			{"mc_unlit_blend_lin",                   make_techset_map("mo_unlit_blend_lin_ndw")},
 			{"mc_unlit_screen_lin_ua",              make_techset_map("mo_unlit_blend_lin_ndw_ua")},
@@ -324,7 +325,10 @@ namespace zonetool::iw5::converter::iw7
 			{"wc_unlit",							make_techset_map("wc_unlit_replace_lin", "wc_unlit_replace_lin_ct")},
 			{"wc_unlit_add",							make_techset_map("wc_unlit_add_lin_ndw", "wc_unlit_add_lin_ct_ndw")},
 			{"wc_unlit_multiply",						make_techset_map("wc_unlit_multiply_lin_ndw")},
-			{"wc_unlit_falloff_add",					make_techset_map("wc_unlit_add_lin_ndw", "wc_unlit_add_lin_ct_ndw")}, // iw7 has no wc falloff add
+			{"wc_unlit_falloff_add",					make_techset_map("wc_unlit_falloff_add_lin_ndw")},
+			{"wc_unlit_falloff_add_lin",				make_techset_map("wc_unlit_falloff_add_lin_ndw")},
+			{"wc_unlit_falloff_screen",					make_techset_map("wc_unlit_falloff_add_lin_ndw")},
+			{"wc_unlit_falloff_screen_lin",				make_techset_map("wc_unlit_falloff_add_lin_ndw")},
 			{"wc_unlit_add_lin",                    make_techset_map("wc_unlit_add_lin_ndw")},
 			{"wc_unlit_add_lin_ua",                 make_techset_map("wc_unlit_add_lin_ndw_ua")},
 			{"wc_unlit_blend_lin",                  make_techset_map("wc_unlit_blend_lin_ndw")},
@@ -333,7 +337,8 @@ namespace zonetool::iw5::converter::iw7
 			{"wc_unlit_falloff_blend_lin_ua",       make_techset_map("wc_unlit_blend_lin_ndw_ua", "wc_unlit_blend_lin_ct_ndw_ua")},
 			{"wc_unlit_screen_lin",                 make_techset_map("wc_unlit_blend_lin_ndw")},
 			{"wc_unlit_blend_lin_custom_objective", make_techset_map("wc_unlit_blend_lin_ndw_custom_objective")},
-			{"wc_unlit_distfalloff_replace",        make_techset_map("wc_unlit_blend_lin_ndw")},
+			{"wc_unlit_distfalloff",                make_techset_map("w_unlit_distfalloff_blend_lin_ndw")},
+			{"wc_unlit_distfalloff_replace",        make_techset_map("w_unlit_distfalloff_blend_lin_ndw")},
 			{"wc_unlit_multiply_lin",               make_techset_map("wc_unlit_multiply_lin_ndw")},
 			{"wc_unlit_replace_lin",                make_techset_map("wc_unlit_replace_lin", "wc_unlit_replace_lin_ct")},
 			{"wc_unlit_replace_lin_nocast",         make_techset_map("wc_unlit_replace_lin", "wc_unlit_replace_lin_ct_nocast")},
@@ -953,6 +958,28 @@ namespace zonetool::iw5::converter::iw7
 				return false;
 			}
 
+			bool uses_2x_multiply(const zonetool::iw5::Material* asset)
+			{
+				constexpr unsigned int blendop_disabled = 0;
+				constexpr unsigned int blend_srccolor = 3;
+				constexpr unsigned int blend_destcolor = 9;
+
+				const auto state_bits = asset->stateBitsTable.get();
+				for (auto i = 0; state_bits && i < asset->stateBitsCount; i++)
+				{
+					const auto bits = state_bits[i].loadBits[0];
+					const auto blend_op = (bits & zonetool::iw5::GFXS0_BLENDOP_RGB_MASK) >> zonetool::iw5::GFXS0_BLENDOP_RGB_SHIFT;
+					const auto src_blend = (bits & zonetool::iw5::GFXS0_SRCBLEND_RGB_MASK) >> zonetool::iw5::GFXS0_SRCBLEND_RGB_SHIFT;
+					const auto dst_blend = (bits & zonetool::iw5::GFXS0_DSTBLEND_RGB_MASK) >> zonetool::iw5::GFXS0_DSTBLEND_RGB_SHIFT;
+					if (blend_op != blendop_disabled && src_blend == blend_destcolor && dst_blend == blend_srccolor)
+					{
+						return true;
+					}
+				}
+
+				return false;
+			}
+
 			const std::unordered_map<std::string, std::string> alpha_tested_unlit_techsets =
 			{
 				{"wc_unlit_replace_lin", "wc_unlit_atest_lin"},
@@ -1374,6 +1401,12 @@ namespace zonetool::iw5::converter::iw7
 				iw7_techset = "unlit_add_lin_nofog_ndw";
 			}
 
+			const auto is_nodraw_portal = (iw7_techset == "w_unlit_distfalloff_blend_lin_ndw" && uses_2x_multiply(asset));
+			if (is_nodraw_portal)
+			{
+				iw7_techset = "nodraw";
+			}
+
 			if (asset->techniqueSet.get())
 			{
 				matdata["techniqueSet->name"] = iw7_techset;
@@ -1419,6 +1452,14 @@ namespace zonetool::iw5::converter::iw7
 				state_flags = 17;
 			}
 
+			if (is_nodraw_portal)
+			{
+				sort_key = 2;
+				camera_region = 11;
+				render_flags = 2;
+				state_flags = 25;
+			}
+
 			matdata["gameFlags"] = game_flags;
 			matdata["unkFlags"] = 0;
 			matdata["sortKey"] = sort_key;
@@ -1453,12 +1494,16 @@ namespace zonetool::iw5::converter::iw7
 			ordered_json constant_table = ordered_json::array();
 			const auto is_lit_techset = iw7_techset.find("_l_sm_") != std::string::npos;
 			const auto is_unlit_techset = iw7_techset.find("_unlit_") != std::string::npos;
+			const auto is_effect_techset = iw7_techset.starts_with("eq_effect") || iw7_techset.starts_with("ev_effect")
+				|| iw7_techset.starts_with("mcopw_effect") || iw7_techset.starts_with("particle_cloud");
 			const auto has_detail_map = iw7_techset.find("d0") != std::string::npos;
 			const auto normal_as_detail = has_detail_map ? dump_normal_as_detail(detail) : ""s;
 			const auto has_falloff = iw7_techset.find("falloff") != std::string::npos;
+			const auto has_zfeather = iw7_techset.find("zfeather") != std::string::npos;
+			const auto has_eyeoffset = iw7_techset.find("eyeoffset") != std::string::npos;
 			const auto has_ua = iw7_techset.find("_ua") != std::string::npos;
 			const auto has_flag = iw7_techset.find("_flag_") != std::string::npos;
-			for (auto i = 0; i < asset->constantCount && techset != "2d"; i++)
+			for (auto i = 0; i < asset->constantCount && techset != "2d" && !is_nodraw_portal; i++)
 			{
 				std::string constant_name(constants[i].name, strnlen(constants[i].name, sizeof(constants[i].name)));
 				if (has_flag && constant_name == "flagParms")
@@ -1470,8 +1515,10 @@ namespace zonetool::iw5::converter::iw7
 
 				if (constants[i].nameHash == 1033475292
 					|| (is_lit_techset && constant_name != "colorTint" && !(has_detail_map && constant_name == "detailScale"))
-					|| (is_unlit_techset && !has_falloff && (constant_name == "falloffBegin" || constant_name == "falloffEndCo" || constant_name == "falloffParms"))
-					|| (is_unlit_techset && !has_ua && constant_name == "uvAnimParms"))
+					|| ((is_unlit_techset || is_effect_techset) && !has_falloff && (constant_name == "falloffBegin" || constant_name == "falloffEndCo" || constant_name == "falloffParms"))
+					|| ((is_unlit_techset || is_effect_techset) && !has_ua && constant_name == "uvAnimParms")
+					|| (is_effect_techset && !has_zfeather && constant_name == "featherParms")
+					|| (is_effect_techset && !has_eyeoffset && constant_name == "eyeOffsetPar"))
 				{
 					continue;
 				}
@@ -1513,11 +1560,22 @@ namespace zonetool::iw5::converter::iw7
 			{
 				add_constant(constant_table, "colorIntensi", 3670886770u, 1.0f, 0.0f, 0.0f, 0.0f);
 			}
-			if (iw7_techset.find("_ct") != std::string::npos || iw7_techset == "2d" || iw7_techset == "wc_unlit_blend_lin_ndw"
+			if (iw7_techset.find("_ct") != std::string::npos || iw7_techset == "2d" || iw7_techset == "nodraw" || iw7_techset == "wc_unlit_blend_lin_ndw"
 				|| iw7_techset == "wc_unlit_atest_lin" || iw7_techset == "wc_unlit_replace_lin" || iw7_techset == "wc_unlit_add_lin_ndw_ua"
-				|| iw7_techset == "unlit_add_lin_nofog_ndw")
+				|| iw7_techset == "unlit_add_lin_nofog_ndw" || iw7_techset == "mo_unlit_add_lin_ndw"
+				|| iw7_techset == "wc_unlit_falloff_add_lin_ndw" || iw7_techset == "w_unlit_distfalloff_blend_lin_ndw")
 			{
 				add_constant(constant_table, "colorTint", 3054254906u, 1.0f, 1.0f, 1.0f, 1.0f);
+			}
+			if (iw7_techset == "nodraw")
+			{
+				add_constant(constant_table, "uvScale", 3809220315u, 1.0f, 1.0f, 0.0f, 0.0f);
+			}
+			if (iw7_techset == "wc_unlit_falloff_add_lin_ndw" || iw7_techset == "w_unlit_distfalloff_blend_lin_ndw")
+			{
+				add_constant(constant_table, "falloffBegin", 1023779314u, 1.0f, 1.0f, 1.0f, 1.0f);
+				add_constant(constant_table, "falloffEndCo", 1797105402u, 0.0f, 0.0f, 0.0f, 0.0f);
+				add_constant(constant_table, "falloffParms", 3185466613u, 0.0f, 1.0f, 0.0f, 1.0f);
 			}
 
 			matdata["constantTable"] = constant_table;
