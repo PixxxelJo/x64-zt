@@ -21,7 +21,7 @@ namespace zonetool::iw5::converter::iw7
 					return;
 				}
 
-				const auto scale = intensity * 1000.0f * 1550.0f * 0.001f;
+				const auto scale = intensity * 15.5f;
 				for (auto i = 0; i < 3; i++)
 				{
 					color[i] = color[i] / intensity * scale;

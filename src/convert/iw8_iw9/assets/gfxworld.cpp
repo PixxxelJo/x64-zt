@@ -540,7 +540,44 @@ namespace zonetool::iw8::converter::iw9
 			}
 		}
 
-		void convert_surfaces(const GfxWorld* asset, target::GfxWorld* result, utils::memory::allocator& allocator)
+		unsigned int world_surface_count(const GfxWorld* asset)
+		{
+			return asset->modelCount ? asset->models[0].startSurfIndex + asset->models[0].surfaceCount : asset->surfaces.count;
+		}
+
+		gfxworld::surface_order order_surfaces(const GfxWorld* asset)
+		{
+			const auto count = asset->surfaces.count;
+			gfxworld::surface_order order;
+			order.source_index.resize(count);
+			std::iota(order.source_index.begin(), order.source_index.end(), 0u);
+
+			std::unordered_map<const Material*, bool> trans_materials;
+			const auto is_opaque = [&](const unsigned int index)
+			{
+				const auto* material = asset->surfaces.surfaces[index].material;
+				const auto [entry, inserted] = trans_materials.try_emplace(material, false);
+				if (inserted && material)
+				{
+					entry->second = material::camera_region(material) == 1;
+				}
+
+				return !entry->second;
+			};
+
+			const auto world_end = order.source_index.begin() + world_surface_count(asset);
+			order.trans_begin = static_cast<unsigned int>(std::stable_partition(order.source_index.begin(), world_end, is_opaque) - order.source_index.begin());
+
+			order.target_index.resize(count);
+			for (auto i = 0u; i < count; i++)
+			{
+				order.target_index[order.source_index[i]] = i;
+			}
+
+			return order;
+		}
+
+		void convert_surfaces(const GfxWorld* asset, const gfxworld::surface_order& order, target::GfxWorld* result, utils::memory::allocator& allocator)
 		{
 			const auto& source = asset->surfaces;
 			auto& surfaces = result->surfaces;
@@ -550,22 +587,25 @@ namespace zonetool::iw8::converter::iw9
 			std::unordered_map<const Material*, unsigned int> material_indices;
 			for (auto i = 0u; i < count; i++)
 			{
-				const auto material = source.surfaces[i].material;
+				const auto material = source.surfaces[order.source_index[i]].material;
 				if (material_indices.emplace(material, static_cast<unsigned int>(materials.size())).second)
 				{
 					materials.emplace_back(material);
 				}
 			}
 
+			std::vector<unsigned char> material_unknown1C(materials.size());
+			std::ranges::transform(materials, material_unknown1C.begin(), material::world_surface_unknown1C);
+
 			surfaces.unknown0 = count;
-			surfaces.unknown4 = asset->modelCount ? asset->models[0].startSurfIndex + asset->models[0].surfaceCount : count;
+			surfaces.unknown4 = world_surface_count(asset);
 			surfaces.unknown8 = count;
 			surfaces.unknownC = static_cast<unsigned int>(materials.size());
 			surfaces.unknown18 = surfaces.unknownC;
 			surfaces.unknown1C = surfaces.unknownC;
 			surfaces.litOpaqueSurfsBegin = 0;
-			surfaces.litOpaqueSurfsEnd = surfaces.unknown4; // 0x2205911
-			surfaces.unknown2C = surfaces.unknown4;
+			surfaces.litOpaqueSurfsEnd = order.trans_begin; // 0x2205911
+			surfaces.unknown2C = order.trans_begin; // 0x4b917e0
 			std::fill(std::begin(surfaces.unknown30), std::end(surfaces.unknown30), surfaces.unknown4);
 			surfaces.unknown50 = count;
 
@@ -581,22 +621,23 @@ namespace zonetool::iw8::converter::iw9
 			auto lost = 0u;
 			for (auto i = 0u; i < count; i++)
 			{
-				const auto& surface = source.surfaces[i];
+				const auto source_index = order.source_index[i];
+				const auto& surface = source.surfaces[source_index];
 				auto& record = records[i];
-				record.baseIndex = geometry.base_indices[i];
-				record.firstCluster = geometry.first_clusters[i];
+				record.baseIndex = geometry.base_indices[source_index];
+				record.firstCluster = geometry.first_clusters[source_index];
 				record.ugbIndex = i;
 				record.materialIndex = material_indices[surface.material];
 				record.triCount = surface.tris.triCount;
 				record.clusterCount = cluster_count(surface);
 				record.vertexCount = surface.tris.vertexCount;
-				record.unknown1C = 63;
+				record.unknown1C = material_unknown1C[record.materialIndex];
 				const auto is_sky = surface.material && (surface.material->surfaceFlags & SURFACE_FLAG_SKY) != 0;
 				record.flags = is_sky ? static_cast<unsigned char>(surface.flags & ~1u) : surface.flags;
 				record.unknown1E = 0xFFFF;
 
 				indices[i] = i;
-				bounds[i] = source.surfaceBounds[i].bounds;
+				bounds[i] = source.surfaceBounds[source_index].bounds;
 
 				auto& data = draw_data[i];
 				data.unknown14 = 0xFFFF;
@@ -609,7 +650,7 @@ namespace zonetool::iw8::converter::iw9
 					continue;
 				}
 
-				const auto& block = geometry.blocks[i];
+				const auto& block = geometry.blocks[source_index];
 				if (!block.valid)
 				{
 					lost++;
@@ -674,7 +715,7 @@ namespace zonetool::iw8::converter::iw9
 			buffers.unknown20 = zeroed_bytes<unsigned int>(buffers.unknown8, allocator);
 			buffers.unknown28 = zeroed_bytes<float>(buffers.unknownC, allocator);
 
-			ZONETOOL_WARNING("gfxworld \"%s\": surface sort ranges and the surface buffers are not converted", asset->name);
+			ZONETOOL_WARNING("gfxworld \"%s\": the surface buffers are not converted", asset->name);
 		}
 
 		void convert_static_model_expansion(const GfxStaticModelExpansion& source, target::GfxWorldStaticModelExpansion& result)
@@ -822,7 +863,23 @@ namespace zonetool::iw8::converter::iw9
 			planes.unknown20 = smodel_indices;
 		}
 
-		void convert_lights(const GfxWorld* asset, target::GfxWorld* result, utils::memory::allocator& allocator)
+		unsigned int* remap_surface_indices(const unsigned int* indices, const unsigned int count, const gfxworld::surface_order& order, utils::memory::allocator& allocator)
+		{
+			if (!indices || !count)
+			{
+				return nullptr;
+			}
+
+			const auto result = allocator.allocate_array<unsigned int>(count);
+			for (auto i = 0u; i < count; i++)
+			{
+				result[i] = indices[i] < order.target_index.size() ? order.target_index[indices[i]] : indices[i];
+			}
+
+			return result;
+		}
+
+		void convert_lights(const GfxWorld* asset, const gfxworld::surface_order& order, target::GfxWorld* result, utils::memory::allocator& allocator)
 		{
 			auto& cells = result->unknown1540;
 			cells.lastSunPrimaryLightIndex = asset->lastSunPrimaryLightIndex;
@@ -847,7 +904,7 @@ namespace zonetool::iw8::converter::iw9
 				entry.unknown0 = geometry.smodelCount;
 				entry.unknown2 = geometry.surfaceCount;
 				entry.unknown8 = copied_bytes(geometry.smodelIndex, geometry.smodelCount, allocator);
-				entry.unknown10 = copied_bytes(geometry.sortedSurfIndex, geometry.surfaceCount, allocator);
+				entry.unknown10 = reinterpret_cast<unsigned char*>(remap_surface_indices(geometry.sortedSurfIndex, geometry.surfaceCount, order, allocator));
 			}
 		}
 
@@ -1161,7 +1218,7 @@ namespace zonetool::iw8::converter::iw9
 			return worlds;
 		}
 
-		unsigned int convert_umbra_user_id(const target::GfxWorld* world, const gfxworld::terrain_surfaces& terrain,
+		unsigned int convert_umbra_user_id(const target::GfxWorld* world, const gfxworld::terrain_surfaces& terrain, const gfxworld::surface_order& order,
 			const std::vector<unsigned int>& probe_instances, const unsigned int id)
 		{
 			auto index = id & UMBRA_USER_ID_INDEX_MASK;
@@ -1169,7 +1226,7 @@ namespace zonetool::iw8::converter::iw9
 			{
 			case UMBRA_USER_ID_SURFACE:
 				index += index >= terrain.first ? terrain.count : 0;
-				return index < world->surfaces.unknown4 ? target::UMBRA_USER_ID_SURFACE | index : target::UMBRA_USER_ID_UNUSED;
+				return index < world->surfaces.unknown4 ? target::UMBRA_USER_ID_SURFACE | order.target_index[index] : target::UMBRA_USER_ID_UNUSED;
 			case UMBRA_USER_ID_SMODEL_COLLECTION:
 				return index < world->smodels.unknown8 ? target::UMBRA_USER_ID_SMODEL_COLLECTION | index : target::UMBRA_USER_ID_UNUSED;
 			case UMBRA_USER_ID_PRIMARY_LIGHT:
@@ -1219,7 +1276,7 @@ namespace zonetool::iw8::converter::iw9
 			return hosts;
 		}
 
-		std::vector<unsigned char> convert_source_umbra_tome(const GfxWorld* asset, const target::GfxWorld* world)
+		std::vector<unsigned char> convert_source_umbra_tome(const GfxWorld* asset, const gfxworld::surface_order& order, const target::GfxWorld* world)
 		{
 			if (!asset->umbraTomeData || asset->umbraTomeSize < sizeof(umbra_tome::UmbraTomeHeader))
 			{
@@ -1284,14 +1341,14 @@ namespace zonetool::iw8::converter::iw9
 				{
 					unsigned int id{};
 					std::memcpy(&id, tome.data() + header.userIDs + 4ull * j, sizeof(id));
-					new_ids.push_back(convert_umbra_user_id(world, terrain, probe_instances, id));
+					new_ids.push_back(convert_umbra_user_id(world, terrain, order, probe_instances, id));
 					unused += new_ids.back() == target::UMBRA_USER_ID_UNUSED;
 				}
 
 				host_count += !hosts[i].empty();
 				for (const auto surface : hosts[i])
 				{
-					new_ids.push_back(target::UMBRA_USER_ID_SURFACE | surface);
+					new_ids.push_back(target::UMBRA_USER_ID_SURFACE | order.target_index[surface]);
 				}
 
 				if (new_ids.size() - new_starts.back() > 0x1000)
@@ -1357,9 +1414,9 @@ namespace zonetool::iw8::converter::iw9
 			return result;
 		}
 
-		void convert_umbra(const GfxWorld* asset, target::GfxWorld* result, utils::memory::allocator& allocator)
+		void convert_umbra(const GfxWorld* asset, const gfxworld::surface_order& order, target::GfxWorld* result, utils::memory::allocator& allocator)
 		{
-			auto data = convert_source_umbra_tome(asset, result);
+			auto data = convert_source_umbra_tome(asset, order, result);
 			if (data.empty())
 			{
 				data = build_single_cell_umbra_tome(asset, result);
@@ -2353,11 +2410,12 @@ namespace zonetool::iw8::converter::iw9
 			result->name = target::xhash_named(map_name(asset->name));
 			result->baseName = asset->baseName;
 
+			const auto order = order_surfaces(asset);
 			convert_bounds(asset, result);
-			convert_surfaces(asset, result, allocator);
+			convert_surfaces(asset, order, result, allocator);
 			convert_static_models(asset, result, allocator);
 			convert_aabb_tree(asset, result, allocator);
-			convert_lights(asset, result, allocator);
+			convert_lights(asset, order, result, allocator);
 
 			result->unknown1990 = 1;
 			result->unknown1998 = copied_bytes(&asset->outdoorLookupMatrix[0][0], 16, allocator);
@@ -2368,7 +2426,7 @@ namespace zonetool::iw8::converter::iw9
 			convert_voxel_trees(asset, result, allocator);
 			convert_dpvs(asset, result, allocator);
 			convert_light_tree(asset, com_world, result, allocator);
-			convert_umbra(asset, result, allocator);
+			convert_umbra(asset, order, result, allocator);
 			convert_transient_zones(asset, result, allocator);
 			convert_lightmap_binding(asset, result, allocator);
 			convert_ocean(asset, result, allocator);

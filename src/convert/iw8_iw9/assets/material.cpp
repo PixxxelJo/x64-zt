@@ -193,6 +193,31 @@ namespace zonetool::iw8::converter::iw9::material
 			return stock;
 		}
 
+		std::unordered_map<std::uint64_t, unsigned char> stock_world_surface_unknown1C(const target::loaded_zone& zone)
+		{
+			std::unordered_map<std::uint64_t, unsigned char> values;
+			for (const auto& asset : zone.assets)
+			{
+				if (asset.referenced || asset.type != target::ASSET_TYPE_GFXWORLD)
+				{
+					continue;
+				}
+
+				const auto& surfaces = static_cast<const target::GfxWorld*>(asset.header)->surfaces;
+				const auto* records = reinterpret_cast<const target::GfxWorldSurface*>(surfaces.unknown68);
+				for (auto i = 0u; records && surfaces.unknown90 && i < surfaces.unknown0; i++)
+				{
+					const auto* material = surfaces.unknown90[records[i].materialIndex];
+					if (material && material->techniqueSet)
+					{
+						values.emplace(hash_value(material->techniqueSet->name), records[i].unknown1C);
+					}
+				}
+			}
+
+			return values;
+		}
+
 		bool has_source_world()
 		{
 			auto found = false;
@@ -243,6 +268,7 @@ namespace zonetool::iw8::converter::iw9::material
 			}
 
 			const auto map_images = inline_hashes(*zone, target::ASSET_TYPE_IMAGE);
+			const auto surface_unknown1C = stock_world_surface_unknown1C(*zone);
 			for (const auto& asset : zone->assets)
 			{
 				const auto* material = static_cast<const target::Material*>(asset.header);
@@ -255,7 +281,9 @@ namespace zonetool::iw8::converter::iw9::material
 				const auto techset = hash_value(material->techniqueSet->name);
 				if (common_techsets.contains(techset) || donor_available.contains(techset))
 				{
-					materials.emplace_back(make_stock_material(material, map_images));
+					auto& stock = materials.emplace_back(make_stock_material(material, map_images));
+					const auto unknown1C = surface_unknown1C.find(techset);
+					stock.world_surface_unknown1C = unknown1C != surface_unknown1C.end() ? unknown1C->second : 63;
 				}
 			}
 
@@ -405,10 +433,27 @@ namespace zonetool::iw8::converter::iw9::material
 			return {};
 		}
 
+		void warn_dropped_textures(const Material* asset)
+		{
+			std::string indexes;
+			for (auto i = 0; asset->textureTable && i < asset->textureCount; i++)
+			{
+				const auto& texture = asset->textureTable[i];
+				if (texture.image && texture.image->name && texture.image->name[0] != '$' && convert_texture_index(texture.index) < 0)
+				{
+					indexes += std::format(" {}", texture.index);
+				}
+			}
+
+			if (!indexes.empty())
+			{
+				ZONETOOL_WARNING("material \"%s\": IW8 texture slots%s have no IW9 slot", asset->name, indexes.data());
+			}
+		}
+
 		std::map<int, const GfxImage*> get_textures(const Material* asset)
 		{
 			std::map<int, const GfxImage*> textures;
-			std::vector<int> dropped;
 			for (auto i = 0; asset->textureTable && i < asset->textureCount; i++)
 			{
 				const auto& texture = asset->textureTable[i];
@@ -421,21 +466,6 @@ namespace zonetool::iw8::converter::iw9::material
 				{
 					textures[index] = texture.image;
 				}
-				else if (texture.image->name[0] != '$')
-				{
-					dropped.push_back(texture.index);
-				}
-			}
-
-			if (!dropped.empty())
-			{
-				std::string indexes;
-				for (const auto index : dropped)
-				{
-					indexes += std::format(" {}", index);
-				}
-
-				ZONETOOL_WARNING("material \"%s\": IW8 texture slots%s have no IW9 slot", asset->name, indexes.data());
 			}
 
 			if ((asset->surfaceFlags & SURFACE_FLAG_SKY) != 0 && !textures.contains(target::MATERIAL_TEXTURE_SKY))
@@ -595,6 +625,23 @@ namespace zonetool::iw8::converter::iw9::material
 			const auto prefix = name.substr(0, slash);
 			return prefix.find('w') != std::string_view::npos && prefix.find('c') != std::string_view::npos
 				&& name.substr(slash + 1).starts_with("lit_") && name.find("_bad_") != std::string_view::npos;
+		}
+
+		bool is_world_unlit_vertex_color_material(const Material* asset)
+		{
+			if (!has_techset_substring(asset, "tw/iw7_unlit_"))
+			{
+				return false;
+			}
+
+			const std::string_view name = asset->techniqueSet->name;
+			return name.ends_with("_vc") || name.find("_vc_") != std::string_view::npos;
+		}
+
+		bool uses_world_vertex_alpha_techset(const Material* asset, const std::uint64_t stock_techset)
+		{
+			return stock_techset == world_vertex_alpha_donor_techset
+				&& (is_world_lit_vertex_alpha_material(asset) || is_world_unlit_vertex_color_material(asset));
 		}
 
 		bool has_distance_fade(const Material* asset)
@@ -1763,7 +1810,7 @@ namespace zonetool::iw8::converter::iw9::material
 			const auto h1_ocean = is_h1_ocean_material(asset) && stock.techset == h1_ocean_donor_techset;
 			const auto h1_ocean_foam = h1_ocean && is_h1_ocean_foam_material(asset);
 			const auto world_blend_vc = is_world_lit_blend_vc_material(asset) && stock.techset == world_blend_vc_donor_techset;
-			const auto world_vertex_alpha = is_world_lit_vertex_alpha_material(asset) && stock.techset == world_vertex_alpha_donor_techset;
+			const auto world_vertex_alpha = uses_world_vertex_alpha_techset(asset, stock.techset);
 			const auto result = allocator.allocate<target::Material>();
 			result->name = name(asset->name);
 			result->contents = convert_contents(asset);
@@ -3021,6 +3068,25 @@ float4 ps_main(ps_input input) : SV_Target0
 		}
 	}
 
+	namespace
+	{
+		const Material* loaded_material(const Material* asset)
+		{
+			const auto* loaded = static_cast<const Material*>(db_find_asset(ASSET_TYPE_MATERIAL, asset->name));
+			return loaded ? loaded : asset;
+		}
+
+		const stock_material* find_stock_template(const Material* asset)
+		{
+			if (asset->decalVolumeMaterial || is_2d_material(asset) || is_compass_material(asset) || is_scope_ui_stencil_material(asset))
+			{
+				return nullptr;
+			}
+
+			return find_stock_material(asset, get_textures(asset));
+		}
+	}
+
 	target::XHash name(const char* name)
 	{
 		return std::string_view(name).find('*') != std::string_view::npos ? target::xhash(name) : target::xhash_named(name);
@@ -3041,6 +3107,29 @@ float4 ps_main(ps_input input) : SV_Target0
 		const auto result = allocator.allocate<target::Material>();
 		result->name = name(asset->name);
 		return result;
+	}
+
+	unsigned char camera_region(const Material* asset)
+	{
+		if (!asset)
+		{
+			return 0;
+		}
+
+		asset = loaded_material(asset);
+		if (is_2d_material(asset) || is_compass_material(asset))
+		{
+			return 1;
+		}
+
+		const auto* stock = find_stock_template(asset);
+		return stock ? stock->camera_region : 0;
+	}
+
+	unsigned char world_surface_unknown1C(const Material* asset)
+	{
+		const auto* stock = asset ? find_stock_template(loaded_material(asset)) : nullptr;
+		return stock ? stock->world_surface_unknown1C : 63;
 	}
 
 	target::Material* convert(const Material* asset, utils::memory::allocator& allocator)
@@ -3065,6 +3154,7 @@ float4 ps_main(ps_input input) : SV_Target0
 			ZONETOOL_WARNING("material \"%s\": the source material is not loaded, it uses a stock template without textures", asset->name);
 		}
 
+		warn_dropped_textures(asset);
 		const auto textures = get_textures(asset);
 		const auto* stock = find_stock_material(asset, textures);
 		if (!stock)
@@ -3103,7 +3193,7 @@ float4 ps_main(ps_input input) : SV_Target0
 		{
 			needs_world_blend_vc_techset = true;
 		}
-		else if (is_world_lit_vertex_alpha_material(asset) && stock->techset == world_vertex_alpha_donor_techset)
+		else if (uses_world_vertex_alpha_techset(asset, stock->techset))
 		{
 			needs_world_vertex_alpha_techset = true;
 		}

@@ -2650,6 +2650,17 @@ namespace zonetool::iw7
 				return buffer;
 			}
 
+			void swap_seektable_endianness(char* data, const std::size_t size)
+			{
+				constexpr std::size_t point_size = 18;
+				for (std::size_t off = 0; off + point_size <= size; off += point_size)
+				{
+					std::reverse(data + off, data + off + 8);
+					std::reverse(data + off + 8, data + off + 16);
+					std::reverse(data + off + 16, data + off + 18);
+				}
+			}
+
 			std::string build(const SndAssetBankEntry& entry, const uint8_t* data, size_t size)
 			{
 				std::string buffer{};
@@ -2689,7 +2700,12 @@ namespace zonetool::iw7
 					}
 				}
 
+				const auto payload_start = buffer.size();
 				buffer.append(reinterpret_cast<const char*>(data), size);
+				if (entry.seekTableSize && entry.seekTableSize <= size)
+				{
+					swap_seektable_endianness(buffer.data() + payload_start, entry.seekTableSize);
+				}
 				return buffer;
 			}
 
@@ -2808,7 +2824,9 @@ namespace zonetool::iw7
 						}
 
 						entry->seekTableSize = header.blockLength;
+						const auto seektable_start = buffer.size();
 						buffer.append(pos, pos + header.blockLength);
+						swap_seektable_endianness(buffer.data() + seektable_start, header.blockLength);
 
 						has_placed_seektable = true;
 					}
@@ -3394,7 +3412,7 @@ namespace zonetool::iw7
 
 					SndAssetBankEntry entry{};
 					entry.id = alias->assetId;
-					entry.looping = alias->flags.looping;
+					entry.looping = static_cast<char>(alias->flags.looping & 1);
 					entry.offset = data_offset;
 
 					auto asset_file = find_asset_file(alias->assetFileName, &entry.format);

@@ -254,8 +254,11 @@ namespace csv_generator
 			add_line("");
 		};
 
-		add_sounds(create_fx_name);
-		add_sounds(create_fx_sounds_name);
+		if (game != game::game_mode::iw7)
+		{
+			add_sounds(create_fx_name);
+			add_sounds(create_fx_sounds_name);
+		}
 		add_effects();
 
 		const auto add_map_asset = [&](const std::string& type, const std::string& ext)
@@ -337,6 +340,11 @@ namespace csv_generator
 		add_iterator("rawfile", "vision/", ".vision", "// visions");
 		add_iterator("rawfile", "sun/", ".sun", "// sun");
 		add_iterator("vfx", "particlesystem/", ".iw7VFX", "// particle systems", false, true);
+		if (game == game::game_mode::iw7)
+		{
+			add_iterator("xanim", "xanim/", ".xab", "// xanims", false);
+			add_iterator("soundbank", "soundbank/", ".json", "// soundbanks", false);
+		}
 
 		const auto add_gsc = [&](const std::string& path)
 		{

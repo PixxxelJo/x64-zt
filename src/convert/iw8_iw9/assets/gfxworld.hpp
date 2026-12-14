@@ -32,6 +32,13 @@ namespace zonetool::iw8::converter::iw9::gfxworld
 		unsigned int count;
 	};
 
+	struct surface_order
+	{
+		std::vector<unsigned int> source_index;
+		std::vector<unsigned int> target_index;
+		unsigned int trans_begin;
+	};
+
 	std::optional<float> find_sea_level(const GfxWorld* asset);
 	zonetool::iw9::GfxWorld* convert(const GfxWorld* asset, utils::memory::allocator& allocator);
 	void dump(GfxWorld* asset);

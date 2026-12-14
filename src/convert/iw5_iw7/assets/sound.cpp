@@ -71,12 +71,41 @@ namespace zonetool::iw5::converter::iw7
 				return path;
 			}
 
+			struct flac_memory_stream
+			{
+				std::string* data;
+				std::size_t pos = 0;
+			};
+
 			FLAC__StreamEncoderWriteStatus write_flac_cb(const FLAC__StreamEncoder*, const FLAC__byte buffer[],
 				const std::size_t bytes, const std::uint32_t, const std::uint32_t, void* user)
 			{
-				auto& out = *static_cast<std::string*>(user);
-				out.append(reinterpret_cast<const char*>(buffer), bytes);
+				auto& stream = *static_cast<flac_memory_stream*>(user);
+				if (stream.pos + bytes > stream.data->size())
+				{
+					stream.data->resize(stream.pos + bytes);
+				}
+				std::memcpy(stream.data->data() + stream.pos, buffer, bytes);
+				stream.pos += bytes;
 				return FLAC__STREAM_ENCODER_WRITE_STATUS_OK;
+			}
+
+			FLAC__StreamEncoderSeekStatus seek_flac_cb(const FLAC__StreamEncoder*, const FLAC__uint64 absolute_byte_offset, void* user)
+			{
+				auto& stream = *static_cast<flac_memory_stream*>(user);
+				if (absolute_byte_offset > stream.data->size())
+				{
+					return FLAC__STREAM_ENCODER_SEEK_STATUS_ERROR;
+				}
+				stream.pos = static_cast<std::size_t>(absolute_byte_offset);
+				return FLAC__STREAM_ENCODER_SEEK_STATUS_OK;
+			}
+
+			FLAC__StreamEncoderTellStatus tell_flac_cb(const FLAC__StreamEncoder*, FLAC__uint64* absolute_byte_offset, void* user)
+			{
+				const auto& stream = *static_cast<const flac_memory_stream*>(user);
+				*absolute_byte_offset = stream.pos;
+				return FLAC__STREAM_ENCODER_TELL_STATUS_OK;
 			}
 
 			bool encode_pcm_to_flac(const std::vector<FLAC__int32>& samples, const unsigned int channels,
@@ -108,7 +137,8 @@ namespace zonetool::iw5::converter::iw7
 				}
 
 				out_flac.clear();
-				if (FLAC__stream_encoder_init_stream(encoder.get(), write_flac_cb, nullptr, nullptr, nullptr, &out_flac)
+				flac_memory_stream stream{ &out_flac, 0 };
+				if (FLAC__stream_encoder_init_stream(encoder.get(), write_flac_cb, seek_flac_cb, tell_flac_cb, nullptr, &stream)
 						!= FLAC__STREAM_ENCODER_INIT_STATUS_OK
 					|| !FLAC__stream_encoder_process_interleaved(encoder.get(), samples.data(), static_cast<uint32_t>(frame_count))
 					|| !FLAC__stream_encoder_finish(encoder.get()))
@@ -410,7 +440,8 @@ namespace zonetool::iw5::converter::iw7
 					alias.donutFadeEnd = alias.distMin;
 
 					alias.flags.channel = src.is_3d ? chan_3d : chan_2d;
-					alias.flags.type = (src.streamed || pcm_bytes > 512 * 1024) ? target::SAT_STREAMED : target::SAT_LOADED;
+					const auto keep_loaded = src.is_3d && src.looping;
+					alias.flags.type = (!keep_loaded && (src.streamed || pcm_bytes > 512 * 1024)) ? target::SAT_STREAMED : target::SAT_LOADED;
 					alias.flags.looping = src.looping ? (src.is_3d ? 3u : 1u) : 0u;
 					alias.flags.ignoreDistanceCheck = src.looping ? 1u : 0u;
 

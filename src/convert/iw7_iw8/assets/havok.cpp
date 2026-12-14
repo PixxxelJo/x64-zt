@@ -2561,6 +2561,26 @@ namespace zonetool::iw7::converter::iw8::havok
 			return blocked;
 		}
 
+		std::uint32_t count_top_deck_probes(const std::vector<convex_result>& solids, const vec3& center, const vec3& normal,
+			const float top)
+		{
+			auto blocked = 0u;
+			for (const auto distance : {4.0f, 8.0f, 16.0f, 24.0f, 32.0f})
+			{
+				for (const auto z_offset : {-16.0f, -8.0f, -2.0f, 4.0f})
+				{
+					auto probe = center + normal * (distance / 32.0f);
+					probe.z = top + (z_offset / 32.0f);
+					blocked += static_cast<std::uint32_t>(std::ranges::count_if(solids, [&](const convex_result& solid)
+					{
+						return is_inside(solid, probe);
+					}));
+				}
+			}
+
+			return blocked;
+		}
+
 		std::optional<ladder> make_ladder(const convex_result& hull, const std::vector<convex_result>& solids)
 		{
 			auto box = empty_bounds();
@@ -2598,7 +2618,16 @@ namespace zonetool::iw7::converter::iw8::havok
 			}
 			else if (back_blocked == front_blocked)
 			{
-				ZONETOOL_WARNING("havok: both sides of the ladder at (%g %g %g) are open", box.min[0] * 32.0f, box.min[1] * 32.0f, box.min[2] * 32.0f);
+				const auto front_top = count_top_deck_probes(solids, face_center(hull, *front), front->normal, box.max[2]);
+				const auto back_top = count_top_deck_probes(solids, face_center(hull, *back), back->normal, box.max[2]);
+				if (back_top < front_top)
+				{
+					std::swap(front, back);
+				}
+				else if (back_top == front_top)
+				{
+					ZONETOOL_WARNING("havok: both sides of the ladder at (%g %g %g) are open", box.min[0] * 32.0f, box.min[1] * 32.0f, box.min[2] * 32.0f);
+				}
 			}
 
 			const auto facing = normalize({front->normal.x, front->normal.y, 0.0f});

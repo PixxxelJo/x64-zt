@@ -2,8 +2,11 @@
 #include "converter.hpp"
 
 #include <game.hpp>
+#include <utils/compression.hpp>
 #include <utils/string.hpp>
 #include <formats/iwd.hpp>
+
+#include <xsk/gsc/engine/iw5_pc.hpp>
 
 #include "assets/xanim_parts.hpp"
 #include "assets/xmodel.hpp"
@@ -33,6 +36,75 @@ namespace zonetool::convert::iw5_iw7
 		std::set<std::string> wanted_map_sounds;
 		std::string level_script_world;
 		std::set<std::string> converted_fx_worlds;
+
+		xsk::gsc::iw5_pc::context& iw5_gsc_context()
+		{
+			static auto context = []
+			{
+				auto result = std::make_unique<xsk::gsc::iw5_pc::context>(xsk::gsc::instance::server);
+				result->init(xsk::gsc::build::prod, {});
+				return result;
+			}();
+			return *context;
+		}
+
+		std::string resolve_scriptfile_name(const char* raw_name)
+		{
+			if (!raw_name || !*raw_name)
+			{
+				return {};
+			}
+
+			std::string name = raw_name;
+			if (std::ranges::all_of(name, [](const unsigned char c) { return std::isdigit(c) != 0; }))
+			{
+				const auto id = static_cast<std::uint32_t>(std::strtoul(name.c_str(), nullptr, 10));
+				auto token = iw5_gsc_context().token_name(id);
+				if (!token.empty() && !token.starts_with("_id_"))
+				{
+					name = std::move(token);
+				}
+				else
+				{
+					name = "scriptfile/" + name;
+				}
+			}
+
+			name = utils::string::to_lower(name);
+			std::ranges::replace(name, '\\', '/');
+			if (!name.ends_with(".gsc"))
+			{
+				name += ".gsc";
+			}
+
+			return name;
+		}
+
+		std::string decompile_scriptfile(const zonetool::iw5::ScriptFile* asset)
+		{
+			if (!asset || !asset->buffer.get() || !asset->bytecode.get() || asset->compressedLen <= 0 || asset->bytecodeLen <= 0)
+			{
+				return {};
+			}
+
+			try
+			{
+				auto& context = iw5_gsc_context();
+				const auto stack = utils::compression::zlib::decompress(
+					{reinterpret_cast<const char*>(asset->buffer.get()), static_cast<std::size_t>(asset->compressedLen)});
+				const auto* bytecode = asset->bytecode.get();
+				const auto assembly = context.disassembler().disassemble(
+					std::vector<std::uint8_t>{bytecode, bytecode + asset->bytecodeLen},
+					std::vector<std::uint8_t>{stack.begin(), stack.end()});
+				const auto tree = context.decompiler().decompile(*assembly);
+				const auto source = context.printer().print(*tree);
+				return {source.begin(), source.end()};
+			}
+			catch (const std::exception&)
+			{
+				return {};
+			}
+		}
 
 		std::string level_script_source(const std::string& map,
 			const zonetool::iw5::converter::iw7::level::animated_models_port& animated,
@@ -177,6 +249,43 @@ namespace zonetool::convert::iw5_iw7
 						{
 							dump_level_vision(level_script_world.data());
 						}
+					}
+				}
+				break;
+			}
+			case source::ASSET_TYPE_SCRIPTFILE:
+			{
+				const auto scriptfile = header_as<source::ScriptFile>(header);
+				const auto name = resolve_scriptfile_name(scriptfile ? scriptfile->name.get() : nullptr);
+				if (name.empty())
+				{
+					break;
+				}
+
+				const auto text = decompile_scriptfile(scriptfile);
+				if (text.empty())
+				{
+					break;
+				}
+
+				level_script_sources[name] = text;
+				if (!level_script_world.empty())
+				{
+					const auto map = utils::string::to_lower(std::filesystem::path(level_script_world).stem().string());
+					const auto is_anim = name.starts_with("maps/animated_models/")
+						|| name.starts_with("common_scripts/_destructible_types_anim_")
+						|| text.find("level.anim_prop_models") != std::string::npos
+						|| text.find("ex_airconditioner_fan") != std::string::npos
+						|| text.find("me_fanceil1_spin") != std::string::npos;
+					if (is_anim || name.ends_with("_fx.gsc"))
+					{
+						const auto world = level_script_world;
+						dump_level(world.data());
+					}
+					else if (name == std::format("maps/createart/{}_art.gsc", map) || name == std::format("maps/createart/{}_fog.gsc", map)
+						|| name == std::format("maps/mp/{}.gsc", map))
+					{
+						dump_level_vision(level_script_world.data());
 					}
 				}
 				break;

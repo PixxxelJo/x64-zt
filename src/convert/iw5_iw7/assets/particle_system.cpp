@@ -437,6 +437,7 @@ namespace zonetool::iw5::converter::iw7
 				}
 
 				auto& data = add_module(build, target::PARTICLE_MODULE_INIT_RUNNER, &target::ParticleModuleTypeDef::initRunner);
+				data.m_useOrientationOptions = target::PARTICLE_USE_ORIENTATION_OPTION_RELATIVE;
 
 				const auto assets = allocate_assets(data.m_linkedAssetList, elem->visualCount, *build.allocator);
 				for (auto i = 0; i < elem->visualCount; i++)
@@ -541,7 +542,8 @@ namespace zonetool::iw5::converter::iw7
 				auto& data = add_module(build, target::PARTICLE_MODULE_INIT_ATLAS, &target::ParticleModuleTypeDef::initAtlas);
 
 				const auto random_start = (elem->atlas.behavior & source::FX_ATLAS_START_MASK) == source::FX_ATLAS_START_RANDOM;
-				data.m_startFrame = random_start ? elem->atlas.entryCount - 1 : 0;
+				data.m_startFrame = 0;
+				data.m_randomIndex = random_start;
 				data.m_loopCount = (elem->atlas.behavior & source::FX_ATLAS_LOOP_ONLY_N_TIMES) != 0 ? elem->atlas.loopCount : -1;
 				data.m_playRate = elem->atlas.fps;
 			}

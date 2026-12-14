@@ -1080,7 +1080,8 @@ namespace zonetool::iw7::converter::iw8::material
 				return {"mo/lit_3_lit_alt_ta1_808800_1002000201000011_0_1_1_0_0_138f0035b_0_0_1_0_0", donor_kind::foliage};
 			}
 
-			return {"mo/lit_3_lit_alt_ta1_808800_1002000000000010_0_1_1_0_0_13830015b_0_0_1_0_0", donor_kind::lit};
+			return {variant.two_sided ? "mo/lit_3_lit_alt_ta1_808800_1002000000000010_0_1_1_0_0_13830015b_0_0_1_0_0"
+				: "mo/lit_3_lit_alt_ta1_800800_1002000000000010_0_1_1_0_0_138f0015b_0_0_1_0_0", donor_kind::lit};
 		}
 
 		const char* get_distortion_donor_techset(const Material* asset, const techset::generated_variant& variant) // TODO: stock mp_rust techset, convert natively
@@ -2496,7 +2497,7 @@ namespace zonetool::iw7::converter::iw8::material
 		auto previous_files = game_files::exchange(game_files::open_casc(iw8_folder()));
 		const auto _ = gsl::finally([&previous_files] { game_files::set(std::move(previous_files)); });
 
-		for (const auto* zone : {"techsets_mp_rust", "techsets_mp_aniyah_tac", "techsets_mp_donetsk"})
+		for (const auto* zone : {"techsets_mp_rust", "techsets_mp_aniyah_tac", "techsets_mp_donetsk", "techsets_mp_hideout"})
 		{
 			if (!donor_techsets.empty())
 			{
@@ -2504,8 +2505,8 @@ namespace zonetool::iw7::converter::iw8::material
 			}
 		}
 
-		for (const auto* zone : {"techsets_mp_rust", "techsets_mp_aniyah_tac", "techsets_mp_donetsk", "techsets_common_core_mp",
-			"techsets_global_mp", "techsets_global_core_mp", "techsets_common_mp", "techsets_common_base_mp", "techsets_global_stream_mp", "techsets_common"})
+		for (const auto* zone : {"techsets_mp_rust", "techsets_mp_aniyah_tac", "techsets_mp_donetsk", "techsets_mp_hideout", "techsets_common_core_mp",
+			"techsets_global_mp", "techsets_global_core_mp", "techsets_common_mp", "techsets_common_base_mp", "techsets_global_stream_mp", "techsets_common", "code_post_gfx"})
 		{
 			if (!referenced_shaders.empty())
 			{

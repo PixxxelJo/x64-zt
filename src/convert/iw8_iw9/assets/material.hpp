@@ -20,6 +20,7 @@ namespace zonetool::iw8::converter::iw9::material
 		unsigned char sort_key;
 		unsigned char unknown17;
 		unsigned char unknown1A;
+		unsigned char world_surface_unknown1C;
 		char unknown40[0x18];
 		int layer_count;
 		int used_layer_count;
@@ -38,6 +39,8 @@ namespace zonetool::iw8::converter::iw9::material
 
 	zonetool::iw9::XHash name(const char* name);
 	zonetool::iw9::Material* reference(const Material* asset, utils::memory::allocator& allocator);
+	unsigned char camera_region(const Material* asset);
+	unsigned char world_surface_unknown1C(const Material* asset);
 	zonetool::iw9::Material* convert(const Material* asset, utils::memory::allocator& allocator);
 	void dump(Material* asset);
 	void dump_compass_material(GfxImage* image);

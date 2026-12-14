@@ -62,28 +62,45 @@ namespace zonetool::iw5::converter::iw7
 			const std::unordered_set<std::string>& available_sounds)
 		{
 			std::map<std::string, std::string> model_anims;
-			const std::regex model_re(R"re(model\s*=\s*"([^"]+)"\s*;)re", std::regex_constants::icase);
-			const std::regex str_anim_re(R"re(level\.anim_prop_models\s*\[\s*model\s*\]\s*\[\s*"[^"]+"\s*\]\s*=\s*"([^"]+)"\s*;)re", std::regex_constants::icase);
-			const std::regex pct_anim_re(R"re(level\.anim_prop_models\s*\[\s*model\s*\]\s*\[\s*"[^"]+"\s*\]\s*=\s*%([A-Za-z0-9_]+)\s*;)re", std::regex_constants::icase);
+			const std::regex assign_str_re(R"re(\b([A-Za-z_]\w*)\s*=\s*"([^"]+)"\s*;)re", std::regex_constants::icase);
+			const std::regex var_anim_re(R"re(level\.anim_prop_models\s*\[\s*([A-Za-z_]\w*)\s*\]\s*\[\s*"[^"]+"\s*\]\s*=\s*(?:"([^"]+)"|%([A-Za-z0-9_]+))\s*;)re", std::regex_constants::icase);
+			const std::regex lit_anim_re(R"re(level\.anim_prop_models\s*\[\s*"([^"]+)"\s*\]\s*\[\s*"[^"]+"\s*\]\s*=\s*(?:"([^"]+)"|%([A-Za-z0-9_]+))\s*;)re", std::regex_constants::icase);
 
 			for (const auto& [path, raw] : script_sources)
 			{
-				if (path.starts_with("maps/animated_models/") && path.ends_with(".gsc"))
+				const auto is_anim_path = path.starts_with("maps/animated_models/") && path.ends_with(".gsc");
+				const auto is_dest_path = path.starts_with("common_scripts/_destructible_types_anim_") && path.ends_with(".gsc");
+				const auto has_anim_prop = raw.find("level.anim_prop_models") != std::string::npos;
+				const auto has_dest_anim = raw.find("\"me_fanceil1_spin\"") != std::string::npos
+					|| raw.find("\"ex_airconditioner_fan\"") != std::string::npos;
+
+				if (is_anim_path || has_anim_prop)
 				{
 					const auto clean = strip_script_comments(raw);
-					std::smatch model_match;
-					if (!std::regex_search(clean, model_match, model_re))
+					std::unordered_map<std::string, std::string> vars;
+					for (auto it = std::sregex_iterator(clean.begin(), clean.end(), assign_str_re); it != std::sregex_iterator(); ++it)
 					{
-						continue;
+						vars[(*it)[1].str()] = (*it)[2].str();
 					}
 
-					std::smatch anim_match;
-					if (std::regex_search(clean, anim_match, str_anim_re) || std::regex_search(clean, anim_match, pct_anim_re))
+					for (auto it = std::sregex_iterator(clean.begin(), clean.end(), var_anim_re); it != std::sregex_iterator(); ++it)
 					{
-						model_anims[model_match[1].str()] = anim_match[1].str();
+						const auto var_it = vars.find((*it)[1].str());
+						if (var_it != vars.end())
+						{
+							const auto anim = (*it)[2].matched ? (*it)[2].str() : (*it)[3].str();
+							model_anims[var_it->second] = anim;
+						}
+					}
+
+					for (auto it = std::sregex_iterator(clean.begin(), clean.end(), lit_anim_re); it != std::sregex_iterator(); ++it)
+					{
+						const auto anim = (*it)[2].matched ? (*it)[2].str() : (*it)[3].str();
+						model_anims[(*it)[1].str()] = anim;
 					}
 				}
-				else if (path.starts_with("common_scripts/_destructible_types_anim_") && path.ends_with(".gsc"))
+
+				if (is_dest_path || has_dest_anim)
 				{
 					const auto clean = strip_script_comments(raw);
 					if (clean.find("\"me_fanceil1_spin\"") != std::string::npos)
@@ -168,7 +185,7 @@ namespace zonetool::iw5::converter::iw7
 			{
 				if (in_loop_sound && !current.origin.empty() && !current.alias.empty())
 				{
-					result.aliases.insert(current.alias);
+					result.aliases.insert(utils::string::to_lower(current.alias));
 					sounds.push_back(current);
 				}
 				current = {};

@@ -307,6 +307,28 @@ namespace zonetool::iw7::converter::iw8::mapents
 			std::sscanf(text.data(), "%f , %f , %f", &vector[0], &vector[1], &vector[2]);
 		}
 
+		bool has_unprerolled_child_effects(const ParticleSystemDef* vfx)
+		{
+			if (!vfx || (vfx->flags & PARTICLE_SYSTEM_DEF_FLAG_PRE_ROLL_CHILD_EFFECTS))
+			{
+				return false;
+			}
+
+			for (auto i = 0; i < vfx->numEmitters; i++)
+			{
+				const auto& emitter = vfx->emitterDefs[i];
+				for (auto j = 0; j < emitter.numStates; j++)
+				{
+					if (emitter.stateDefs[j].flags & PARTICLE_STATE_DEF_FLAG_HAS_CHILD_EFFECTS)
+					{
+						return true;
+					}
+				}
+			}
+
+			return false;
+		}
+
 		bool convert_oneshot_effects(const std::string& map, const std::string& map_script, target::ClientSideEffects& effects, utils::memory::allocator& allocator)
 		{
 			const auto stock_script = get_stock_createfx_script(map);
@@ -331,7 +353,8 @@ namespace zonetool::iw7::converter::iw8::mapents
 				read_vector(oneshot.origin, effect.origin);
 				read_vector(oneshot.angles, effect.angles);
 				effect.radius = 0.0f; // 0 spawns at load, no spatial tree (sub_16896F0)
-				effect.delayMsec = oneshot.delay.empty() ? 0 : static_cast<int>(std::stof(oneshot.delay) * 1000.0f);
+				const auto delay = oneshot.delay.empty() ? 0 : static_cast<int>(std::stof(oneshot.delay) * 1000.0f);
+				effect.delayMsec = (delay < 0 && has_unprerolled_child_effects(vfx)) ? 0 : std::max(delay, -4000);
 				effect.effect.particleSystemDef = allocator.allocate<target::ParticleSystemDef>();
 				const_cast<target::ParticleSystemDef*>(effect.effect.particleSystemDef)->name = allocator.duplicate_string(vfx->name);
 			}
