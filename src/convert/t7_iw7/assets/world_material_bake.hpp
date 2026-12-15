@@ -90,6 +90,8 @@ namespace zonetool::t7
 
 		void set_rel_hdr_exposure(float luminance);
 
+		float get_rel_hdr_exposure();
+
 		float estimate_underlying_gloss(const std::vector<const Material*>& materials);
 
 		struct worker
@@ -162,6 +164,7 @@ namespace zonetool::t7
 			std::vector<std::pair<std::uint32_t, std::array<float, 4>>> constants;
 			std::vector<effect_image> images;
 			bool frame_blend = false;
+			bool old_hdr_scale = false;
 			std::vector<std::uint32_t> frames;
 			std::uint32_t source_columns = 1;
 			std::uint32_t source_rows = 1;

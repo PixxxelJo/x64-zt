@@ -21,5 +21,13 @@ namespace zonetool::t7
 		bool remember(XAssetType type, void* header);
 		void convert_pending();
 		void add_stock_techset_rows(const std::string& zone_name);
+
+		struct scene_spawn
+		{
+			const XModel* model = nullptr;
+			XAnimParts* anim = nullptr;
+		};
+		scene_spawn resolve_scriptbundle_scene(const std::string& name);
+		std::vector<std::string> supercar_companions(const std::string& model_name);
 	}
 }

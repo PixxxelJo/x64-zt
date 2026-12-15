@@ -532,6 +532,56 @@ namespace zonetool::t7
 					std::memcpy(memory, blob.data(), blob.size());
 					return memory;
 				}
+
+				builder::triangle transform_triangle(const xmodel_collision::triangle& src, const float origin[3], const float axis[3][3],
+					const bool mirrored)
+				{
+					builder::triangle tri{};
+					for (auto c = 0; c < 3; c++)
+					{
+						const auto& p = src.verts[mirrored && c ? 3 - c : c];
+						for (auto k = 0; k < 3; k++)
+						{
+							const auto w = origin[k] + p[0] * axis[0][k] + p[1] * axis[1][k] + p[2] * axis[2][k];
+							tri.verts[c][k] = w * havok_scale;
+						}
+					}
+					tri.surface_tag = 0;
+					tri.contents = static_cast<int>(src.contents);
+					tri.material_crc = material_crc(src.flags);
+					tri.user_data = src.flags;
+					return tri;
+				}
+
+				void angles_to_axis(const float angles[3], float axis[3][3])
+				{
+					constexpr auto deg_to_rad = 3.14159265358979323846f / 180.0f;
+					const auto pitch = angles[0] * deg_to_rad;
+					const auto yaw = angles[1] * deg_to_rad;
+					const auto roll = angles[2] * deg_to_rad;
+					const auto sp = std::sin(pitch), cp = std::cos(pitch);
+					const auto sy = std::sin(yaw), cy = std::cos(yaw);
+					const auto sr = std::sin(roll), cr = std::cos(roll);
+
+					axis[0][0] = cp * cy;
+					axis[0][1] = cp * sy;
+					axis[0][2] = -sp;
+					axis[1][0] = sr * sp * cy - cr * sy;
+					axis[1][1] = sr * sp * sy + cr * cy;
+					axis[1][2] = sr * cp;
+					axis[2][0] = cr * sp * cy + sr * sy;
+					axis[2][1] = cr * sp * sy - sr * cy;
+					axis[2][2] = cr * cp;
+				}
+
+				bool parse_vec3(const std::string* text, float (&out)[3])
+				{
+					if (!text)
+					{
+						return false;
+					}
+					return std::sscanf(text->data(), "%f %f %f", &out[0], &out[1], &out[2]) == 3;
+				}
 			}
 
 			void dump(clipMap_t* asset)
@@ -818,21 +868,23 @@ namespace zonetool::t7
 					auto outside = false;
 					for (const auto& t : model_tris[sm.xmodel])
 					{
-						builder::triangle tri{};
-						for (auto c = 0; c < 3; c++)
+						float axis[3][3]{};
+						for (auto r = 0; r < 3; r++)
 						{
-							const auto& p = t.verts[mirrored && c ? 3 - c : c];
-							for (auto k = 0; k < 3; k++)
+							for (auto c = 0; c < 3; c++)
 							{
-								const auto w = sm.origin[k] + p[0] * inv[0][k] + p[1] * inv[1][k] + p[2] * inv[2][k];
-								outside |= w < sm.absmin[k] - 1.0 || w > sm.absmax[k] + 1.0;
-								tri.verts[c][k] = static_cast<float>(w) * havok_scale;
+								axis[r][c] = static_cast<float>(inv[r][c]);
 							}
 						}
-						tri.surface_tag = 0;
-						tri.contents = static_cast<int>(t.contents);
-						tri.material_crc = material_crc(t.flags);
-						tri.user_data = t.flags;
+						const auto tri = transform_triangle(t, sm.origin, axis, mirrored);
+						for (auto c = 0; c < 3; c++)
+						{
+							for (auto k = 0; k < 3; k++)
+							{
+								const auto w = tri.verts[c][k] / havok_scale;
+								outside |= w < sm.absmin[k] - 1.0f || w > sm.absmax[k] + 1.0f;
+							}
+						}
 						world.triangles.push_back(tri);
 						baked_tris++;
 					}
@@ -852,6 +904,67 @@ namespace zonetool::t7
 					{
 						ZONETOOL_WARNING("clipmap: %u baked static models have collision more than 1 unit outside their "
 							"absmin / absmax", baked_outside);
+					}
+				}
+
+				if (source_ents && source_ents->entityString)
+				{
+					const auto parsed = map_entities::parse(std::string(source_ents->entityString,
+						strnlen(source_ents->entityString, source_ents->numEntityChars)));
+					auto baked_vehicles = 0u, baked_vehicle_tris = 0u;
+					for (const auto& e : parsed)
+					{
+						if (!e.is("classname", "script_model") || !e.is("targetname", "destructible"))
+						{
+							continue;
+						}
+						XModel* veh_model = nullptr;
+						if (const auto* mname = e.get("model"); mname && !mname->empty())
+						{
+							veh_model = find_asset<XModel>(ASSET_TYPE_XMODEL, mname->data());
+						}
+						if (!veh_model)
+						{
+							constexpr std::string_view prefix = "destructibledef/";
+							if (const auto* script = e.get("script"); script && script->starts_with(prefix))
+							{
+								if (const auto* def = find_asset<DestructibleDef>(ASSET_TYPE_DESTRUCTIBLEDEF, script->substr(prefix.size()).data());
+									def && def->model8)
+								{
+									veh_model = def->model8;
+								}
+							}
+						}
+						if (!veh_model || !veh_model->name || !std::string_view(veh_model->name).starts_with("veh_"))
+						{
+							continue;
+						}
+						float origin[3]{};
+						if (!parse_vec3(e.get("origin"), origin))
+						{
+							continue;
+						}
+						float angles[3]{};
+						parse_vec3(e.get("angles"), angles);
+						float axis[3][3]{};
+						angles_to_axis(angles, axis);
+
+						auto tris_it = model_tris.find(veh_model);
+						if (tris_it == model_tris.end())
+						{
+							tris_it = model_tris.emplace(veh_model, xmodel_collision::triangles(veh_model)).first;
+						}
+						for (const auto& t : tris_it->second)
+						{
+							world.triangles.push_back(transform_triangle(t, origin, axis, false));
+							baked_vehicle_tris++;
+						}
+						baked_vehicles++;
+					}
+					if (baked_vehicles)
+					{
+						ZONETOOL_INFO("clipmap: %u destructible vehicle script_models baked into the world shape (%u triangles)",
+							baked_vehicles, baked_vehicle_tris);
 					}
 				}
 
@@ -1232,6 +1345,43 @@ namespace zonetool::t7
 					file.write(volumes_text.data(), volumes_text.size(), 1);
 					file.close();
 				}
+				{
+					auto spawned_fxanims = 0u;
+					for (auto& e : entities)
+					{
+						if (!e.is("classname", "scriptbundle_scene") || !e.is("auto-run", "play"))
+						{
+							continue;
+						}
+						const auto* bundle = e.get("scriptbundlename");
+						if (!bundle)
+						{
+							continue;
+						}
+						const auto spawn = map::resolve_scriptbundle_scene(*bundle);
+						if (!spawn.model || !spawn.model->name || !spawn.anim || !spawn.anim->name)
+						{
+							continue;
+						}
+						const auto origin = e.get("origin") ? *e.get("origin") : "0 0 0"s;
+						const auto* angles = e.get("angles");
+						e.keys.clear();
+						e.keys.push_back({ "classname", "script_model" });
+						e.keys.push_back({ "model", xmodel::iw7_name(spawn.model->name) });
+						e.keys.push_back({ "targetname", "t7_fxanim" });
+						e.keys.push_back({ "script_noteworthy", spawn.anim->name });
+						e.keys.push_back({ "origin", origin });
+						if (angles)
+						{
+							e.keys.push_back({ "angles", *angles });
+						}
+						spawned_fxanims++;
+					}
+					if (spawned_fxanims)
+					{
+						ZONETOOL_INFO("clipmap: %u auto-run scriptbundle_scene entities spawned as animated script_models", spawned_fxanims);
+					}
+				}
 				map_entities::keep_spawnable(entities);
 				{
 					auto resolved_destructibles = 0u;
@@ -1259,6 +1409,48 @@ namespace zonetool::t7
 					if (resolved_destructibles)
 					{
 						ZONETOOL_INFO("clipmap: %u destructible entities resolved to their DestructibleDef intact model", resolved_destructibles);
+					}
+					const auto initial_count = entities.size();
+					auto attached_companions = 0u;
+					for (std::size_t idx = 0; idx < initial_count; idx++)
+					{
+						const auto& e = entities[idx];
+						const auto* model = e.get("model");
+						const auto* origin = e.get("origin");
+						if (!e.is("classname", "script_model") || !model || !origin)
+						{
+							continue;
+						}
+						const auto companions = map::supercar_companions(*model);
+						if (companions.empty())
+						{
+							continue;
+						}
+						const auto origin_val = *origin;
+						const auto has_angles = e.get("angles") != nullptr;
+						const auto angles_val = has_angles ? *e.get("angles") : std::string{};
+						for (const auto& cname : companions)
+						{
+							if (!find_asset<XModel>(ASSET_TYPE_XMODEL, cname.data()))
+							{
+								continue;
+							}
+							map_entities::entity comp{};
+							comp.keys.push_back({ "classname", "script_model" });
+							comp.keys.push_back({ "model", xmodel::iw7_name(cname.data()) });
+							comp.keys.push_back({ "origin", origin_val });
+							if (has_angles)
+							{
+								comp.keys.push_back({ "angles", angles_val });
+							}
+							comp.keys.push_back({ "targetname", "supercar_part" });
+							entities.push_back(std::move(comp));
+							attached_companions++;
+						}
+					}
+					if (attached_companions)
+					{
+						ZONETOOL_INFO("clipmap: %u supercar companion script_models attached", attached_companions);
 					}
 				}
 				if (map::zombies_map(asset->name))

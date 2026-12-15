@@ -1020,8 +1020,7 @@ namespace zonetool::t7
 				for (auto k = 0u; k < own.size(); k++)
 				{
 					sh_coeffs sh;
-					const auto facing_sun = sun_lit && (own[k][3] * sun.dir[0] + own[k][4] * sun.dir[1] + own[k][5] * sun.dir[2]) > -0.1f;
-					probe_sh(lighting, own[k].data(), sun_visibility(own[k].data(), facing_sun ? &m : nullptr), sh);
+					probe_sh(lighting, own[k].data(), sun_visibility(own[k].data(), &m), sh);
 					put(first + k, own[k].data(), sh);
 					own_lit += sh[27] >= 0.5f;
 				}

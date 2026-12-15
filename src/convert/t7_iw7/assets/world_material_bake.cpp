@@ -5643,8 +5643,9 @@ namespace zonetool::t7
 
 			constants.push_back({ r_hash_string("colorTint"), { 1.0f, 1.0f, 1.0f, 1.0f } });
 
+			bool registered_flipbook = false;
 			auto uv_animated = false;
-			if (p.forward_emissive && inf.model && !p.decal && !p.alpha_test && !p.detail && !slot)
+			if (p.forward_emissive && !p.alpha_test && !p.detail && !slot)
 			{
 				const std::string bo3_ts = material->techniqueSet ? material->techniqueSet->name : "";
 				if (bo3_ts.find("_scroll") != std::string::npos && name.find("noscroll") == std::string::npos)
@@ -5670,16 +5671,20 @@ namespace zonetool::t7
 						}
 						if (anim_var.empty())
 						{
-							if (const auto* uv = find_variable(prog, "uvScroll"))
+							for (const char* bname : { "uvScroll", "uvScroll1", "uvScroll2" })
 							{
-								const auto u0 = read_float(prog, uv, 0);
-								const auto v0 = read_float(prog, uv, 1);
-								if (std::isfinite(u0) && std::isfinite(v0) && (std::fabs(u0) > 1e-4f || std::fabs(v0) > 1e-4f))
+								if (const auto* uv = find_variable(prog, bname))
 								{
-									scroll_u = u0;
-									scroll_v = v0;
-									anim_var = "uvScroll";
-									base_uv_scroll = true;
+									const auto u0 = read_float(prog, uv, 0);
+									const auto v0 = read_float(prog, uv, 1);
+									if (std::isfinite(u0) && std::isfinite(v0) && (std::fabs(u0) > 1e-4f || std::fabs(v0) > 1e-4f))
+									{
+										scroll_u = u0;
+										scroll_v = v0;
+										anim_var = bname;
+										base_uv_scroll = true;
+										break;
+									}
 								}
 							}
 						}
@@ -5693,7 +5698,7 @@ namespace zonetool::t7
 						}
 						if (anim_var.empty())
 						{
-							for (const char* sname : { "scrollUVs", "scrollUVs2" })
+							for (const char* sname : { "scrollUVs", "scrollUVs1", "scrollUVs2", "scrollUVs3" })
 							{
 								if (const auto* v = find_variable(prog, sname))
 								{
@@ -5728,7 +5733,7 @@ namespace zonetool::t7
 					scan_anim(lit);
 					scan_anim(mp);
 
-					const auto is_flipbook = row_count > 1.5f || col_count > 1.5f;
+					const auto is_flipbook = inf.model && !p.decal && (row_count > 1.5f || col_count > 1.5f);
 					if (is_flipbook)
 					{
 						float image_time = 0.0f;
@@ -5757,27 +5762,77 @@ namespace zonetool::t7
 							}
 							if (const auto* et = find_variable(prog, "emissiveTint1"))
 							{
-								for (auto c = 0u; c < 3; c++)
+								const auto r0 = read_float(prog, et, 0);
+								const auto g0 = read_float(prog, et, 1);
+								const auto b0 = read_float(prog, et, 2);
+								if (std::isfinite(r0) && std::isfinite(g0) && std::isfinite(b0)
+									&& r0 >= 0.0f && g0 >= 0.0f && b0 >= 0.0f && (r0 > 0.0f || g0 > 0.0f || b0 > 0.0f))
 								{
-									const auto v = read_float(prog, et, c);
-									if (std::isfinite(v) && v > 0.0f) tint_rgb[c] = v;
+									tint_rgb[0] = r0;
+									tint_rgb[1] = g0;
+									tint_rgb[2] = b0;
 								}
 							}
 						};
 						scan_flip(lit);
 						scan_flip(mp);
 
+						const auto tint_peak = std::max({ 1.0f, tint_rgb[0], tint_rgb[1], tint_rgb[2] });
+						for (auto c = 0u; c < 3; c++)
+						{
+							tint_rgb[c] /= tint_peak;
+						}
+
 						const auto rows = static_cast<unsigned int>(std::lround(row_count));
 						const auto cols = static_cast<unsigned int>(std::lround(col_count));
 						const auto pow2 = [](const unsigned int n) { return n >= 1 && (n & (n - 1)) == 0; };
-						const auto* color_tex = find_texture(material, hash_color_map);
-						const auto* color_img = color_tex && readable(color_tex->image, sizeof(GfxImage)) ? color_tex->image : nullptr;
+						const GfxImage* color_img = nullptr;
+						const auto pick_tex = [&](const std::string_view prefix)
+						{
+							for (const auto* prog : { &mp, &lit })
+							{
+								for (const auto& t : prog->textures)
+								{
+									if (t.name.starts_with(prefix) && readable(t.image, sizeof(GfxImage))
+										&& t.image->name && t.image->name[0] != '$')
+									{
+										return t.image;
+									}
+								}
+							}
+							return static_cast<const GfxImage*>(nullptr);
+						};
+						color_img = pick_tex("emissiveMap");
+						if (!color_img)
+						{
+							color_img = pick_tex("colorMap");
+						}
+						if (!color_img)
+						{
+							const auto* color_tex = find_texture(material, hash_color_map);
+							if (color_tex && readable(color_tex->image, sizeof(GfxImage))
+								&& color_tex->image->name && color_tex->image->name[0] != '$')
+							{
+								color_img = color_tex->image;
+							}
+						}
 						if (uv_toggle && image_time > 1e-4f && pow2(rows) && pow2(cols) && rows * cols >= 2 && rows * cols <= 256 && color_img)
 						{
 							if (const auto decoded = material_texture::decode(color_img); decoded && !decoded->is_float && decoded->width > 0 && decoded->height > 0 && !decoded->levels8.empty())
 							{
 								if (const auto* eq_donor = world_techset_donors::find("eq_effect_zfeather_blend_tab_lin_ndw_nocast_evc_em"))
 								{
+									auto min_alpha = 255u;
+									if (p.surface)
+									{
+										const auto& lvl0 = decoded->levels8[0];
+										for (std::size_t i = 3; i < lvl0.size(); i += 4)
+										{
+											min_alpha = std::min<unsigned int>(min_alpha, lvl0[i]);
+										}
+									}
+									const auto luma_alpha = p.surface && min_alpha == 255u;
+
 									const auto fb_img = base + "_fb";
 									if (claim_image(fb_img, name, true))
 									{
@@ -5793,12 +5848,17 @@ namespace zonetool::t7
 												std::vector<std::uint8_t> rgba(static_cast<std::size_t>(lw) * lh * 4);
 												for (std::size_t i = 0; i < static_cast<std::size_t>(lw) * lh; i++)
 												{
+													float lin_rgb[3]{};
 													for (auto c = 0u; c < 3; c++)
 													{
-														const auto lin = std::pow(static_cast<float>(src_lvl[i * 4 + c]) / 255.0f, 2.2f) * tint_rgb[c];
-														rgba[i * 4 + c] = to_byte(std::pow(std::clamp(lin, 0.0f, 1.0f), 1.0f / 2.2f));
+														const auto v = static_cast<float>(src_lvl[i * 4 + c]) / 255.0f;
+														const auto dec = decoded->srgb ? srgb_decode(v) : v;
+														lin_rgb[c] = dec * tint_rgb[c];
+														rgba[i * 4 + c] = to_byte(std::sqrt(std::clamp(lin_rgb[c], 0.0f, 1.0f)));
 													}
-													rgba[i * 4 + 3] = p.surface ? src_lvl[i * 4 + 3] : 255;
+													rgba[i * 4 + 3] = !p.surface ? 255
+														: luma_alpha ? to_byte(std::sqrt(std::clamp(std::max({ lin_rgb[0], lin_rgb[1], lin_rgb[2] }), 0.0f, 1.0f)))
+														: src_lvl[i * 4 + 3];
 												}
 												fb_levels.rgba.emplace_back(std::move(rgba));
 											}
@@ -5822,7 +5882,7 @@ namespace zonetool::t7
 									eq_inf.camera_region = eq_donor->camera_region;
 									eq_inf.casts_shadow = false;
 									eq_inf.lightmapped = false;
-									const auto em_val = (emissive_scale > 0.0f ? emissive_scale : hdr_scale) * map::bo3_light_scale;
+									const auto em_val = (emissive_scale > 0.0f ? emissive_scale : hdr_scale * tint_peak) * map::bo3_light_scale;
 									const std::vector<std::pair<std::uint32_t, std::array<float, 4>>> eq_consts = {
 										{ 1128936273u, { static_cast<float>(cols), static_cast<float>(rows), 1.0f, 1.0f } },
 										{ 1300144692u, { 60000.0f, 1.0f / 60000.0f, 1.0f / 60000.0f, std::numeric_limits<float>::quiet_NaN() } },
@@ -5847,18 +5907,44 @@ namespace zonetool::t7
 										std::lock_guard _(flipbook_mutex);
 										flipbook_map.emplace(material, flipbook_screen{ name, vfx_mat, fb_img, rows, cols, fps, em_val });
 									}
-									ZONETOOL_INFO("model material %s: registered native flipbook %ux%u @ %.2f fps (%s)", name.data(), cols, rows, fps, vfx_mat.data());
+									registered_flipbook = true;
+									ZONETOOL_INFO("model material %s: registered native flipbook %ux%u @ %.2f fps (%s -> %s)", name.data(), cols, rows, fps, color_img->name, vfx_mat.data());
 								}
 							}
 						}
 					}
-					if (!is_flipbook && !anim_var.empty())
+					if (!registered_flipbook && !anim_var.empty())
 					{
+						const auto find_bound_tex = [&](const std::string_view prefix) -> std::string_view
+						{
+							for (const auto* prog : { &mp, &lit })
+							{
+								for (const auto& t : prog->textures)
+								{
+									if (t.name.starts_with(prefix) && readable(t.image, sizeof(GfxImage)) && t.image->name)
+									{
+										std::string_view img_name = t.image->name;
+										if (!img_name.empty() && img_name[0] == ',')
+										{
+											img_name.remove_prefix(1);
+										}
+										return img_name;
+									}
+								}
+							}
+							return {};
+						};
+						const auto color_name = find_bound_tex("colorMap");
+						const auto normal_name = find_bound_tex("normalMap");
+						const auto black_albedo = color_name.empty() || color_name.starts_with("$black");
+						const auto flat_normal = normal_name.empty() || normal_name.starts_with("$identity");
+						const auto pure_emissive_screen = black_albedo && flat_normal && emissive_scale > 0.0f;
 						if (!p.surface || promote_opaque)
 						{
 							const auto whole_surface_scroll = base_uv_scroll
-								|| (promote_opaque && std::fabs(scroll_u) <= 0.5f && std::fabs(scroll_v) <= 0.5f);
-							if (whole_surface_scroll)
+								|| (promote_opaque && std::fabs(scroll_u) <= 0.5f && std::fabs(scroll_v) <= 0.5f)
+								|| pure_emissive_screen;
+							if (whole_surface_scroll && inf.model && !p.decal)
 							{
 								if (const auto* ua = world_techset_donors::find("mo_l_sm_ua_replace_i0c0e0", 0))
 								{
@@ -5889,10 +5975,51 @@ namespace zonetool::t7
 										name.data(), ua->techset, scroll_u, scroll_v, rot_rad, anim_var.data());
 								}
 							}
+							else if (whole_surface_scroll && !inf.model && pure_emissive_screen && !emissive_levels.empty())
+							{
+								if (const auto* ua = world_techset_donors::find("w_unlit_replace_lin_ct_ua"))
+								{
+									image_levels ua_image{ p.width, p.height };
+									for (std::size_t l = 0; l < emissive_levels.size(); l++)
+									{
+										const auto& el = emissive_levels[l];
+										std::vector<std::uint8_t> rgba(el.size() / 3 * 4);
+										for (std::size_t i = 0; i < el.size() / 3; i++)
+										{
+											for (auto c = 0u; c < 3; c++)
+											{
+												rgba[i * 4 + c] = to_byte(std::sqrt(std::max(el[i * 3 + c], 0.0f) / emissive_scale));
+											}
+											rgba[i * 4 + 3] = 255;
+										}
+										ua_image.rgba.emplace_back(std::move(rgba));
+									}
+									const auto ua_name = base + "_ua";
+									claim_image(ua_name, name, false);
+									total_image_bytes += write_image(ua_name, ua_image, DXGI_FORMAT_BC7_UNORM, zonetool::iw7::TS_COLOR_MAP, 0x300, gpu);
+									images.clear();
+									images.push_back({ hash_color_map, ua_name });
+									const auto tint = emissive_scale * map::bo3_light_scale;
+									constants.clear();
+									constants.push_back({ 1128936273u, { 1.0f, 1.0f, 1.0f, 1.0f } });
+									constants.push_back({ 1894494101u, { scroll_u, scroll_v, rot_rad, 0.0f } });
+									constants.push_back({ r_hash_string("colorTint"), { tint, tint, tint, 1.0f } });
+									write_donor = ua;
+									write_inf.cls = surface_class::opaque;
+									write_inf.camera_region = ua->camera_region;
+									write_inf.sort_key = ua->sort_key;
+									uv_animated = true;
+									ZONETOOL_INFO("world material %s: BO3 opaque animated emissive as %s (uvAnimParms %.4g, %.4g, %.4g; tint %.4g from %s)",
+										name.data(), ua->techset, scroll_u, scroll_v, rot_rad, tint, anim_var.data());
+								}
+							}
 						}
 						else if (emissive_scale > 0.0f && coverage.rgba.size() == emissive_levels.size())
 						{
-							if (const auto* ua = world_techset_donors::find("mo_unlit_blend_lin_ct_ndw_ua"))
+							const auto* ua = inf.model
+								? world_techset_donors::find("mo_unlit_blend_lin_ct_ndw_ua")
+								: world_techset_donors::find(additive_decal(material) ? "wc_unlit_add_lin_ct_ndw_ua" : "wc_unlit_blend_lin_ct_ndw_ua");
+							if (ua)
 							{
 								image_levels ua_image{ p.width, p.height };
 								for (std::size_t l = 0; l < emissive_levels.size(); l++)
@@ -5922,11 +6049,11 @@ namespace zonetool::t7
 								constants.push_back({ r_hash_string("colorTint"), { tint, tint, tint, 1.0f } });
 								write_donor = ua;
 								write_inf.cls = surface_class::trans;
-								write_inf.camera_region = 3;
-								write_inf.sort_key = 26;
+								write_inf.camera_region = ua->camera_region;
+								write_inf.sort_key = ua->sort_key;
 								uv_animated = true;
-								ZONETOOL_INFO("model material %s: BO3 transparent animated emissive as %s (uvAnimParms %.4g, %.4g, %.4g; tint %.4g from %s)",
-									name.data(), ua->techset, scroll_u, scroll_v, rot_rad, tint, anim_var.data());
+								ZONETOOL_INFO("%s material %s: BO3 transparent animated emissive as %s (uvAnimParms %.4g, %.4g, %.4g; tint %.4g from %s)",
+									inf.model ? "model" : "world", name.data(), ua->techset, scroll_u, scroll_v, rot_rad, tint, anim_var.data());
 							}
 						}
 					}
@@ -6174,6 +6301,11 @@ namespace zonetool::t7
 		void set_rel_hdr_exposure(const float luminance)
 		{
 			rel_hdr_exposure = std::max(1.0f, luminance);
+		}
+
+		float get_rel_hdr_exposure()
+		{
+			return rel_hdr_exposure;
 		}
 
 		float estimate_underlying_gloss(const std::vector<const Material*>& materials)

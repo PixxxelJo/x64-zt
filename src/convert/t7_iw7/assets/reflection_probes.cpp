@@ -370,7 +370,7 @@ namespace zonetool::t7
 				{
 					const auto size = cube_size >> m;
 					const auto lod = bo3_lod(m);
-					const auto clamp_k = std::max(1.26816f, 6.0f * std::exp2(-0.7f * static_cast<float>(m)));
+					const auto clamp_k = std::max(2.0f, 8.0f * std::exp2(-0.55f * static_cast<float>(m)));
 					const auto clamp_num = clamp_k * diff_lum;
 					for (auto face = 0u; face < 6; face++)
 					{
@@ -684,7 +684,7 @@ namespace zonetool::t7
 					vol_ratios[k] = vol_ratio;
 
 					DirectX::ScratchImage levels;
-					const auto spec_balance = k < local_count ? 0.55f : 0.70f;
+					const auto spec_balance = k < local_count ? 0.80f : 0.95f;
 					resample(cube, rot, probe.exposure * vol_ratio * spec_balance, map::bo3_light_scale,
 						static_cast<float>(diff_lum[k]), levels);
 					cubes[k] = encode(levels);

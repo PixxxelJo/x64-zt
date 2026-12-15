@@ -4774,7 +4774,7 @@ namespace zonetool::t7
 		std::uint32_t unknown1638Count;
 		char unknown1634[0x4];
 		char* unknown1638;
-		char unknown1640[0x500];
+		GfxVBLOOMGPU vbloom[4];
 		std::uint32_t unknown1B48Count;
 		char unknown1B44[0x4];
 		char* unknown1B48;
@@ -4794,7 +4794,7 @@ namespace zonetool::t7
 		std::uint32_t unknown1BA8Count;
 		char unknown1BA4[0x4];
 		char* unknown1BA8;
-		char unknown1BB0[0x440];
+		GfxVCOLORGPU vcolor[4];
 		std::uint32_t unknown1FF8Count;
 		char unknown1FF4[0x4];
 		char* unknown1FF8;
@@ -5837,6 +5837,8 @@ namespace zonetool::t7
 	static_assert(offsetof(GfxWorld, dpvsDyn) == 0x478);
 	static_assert(offsetof(GfxWorld, siegeAnims) == 0x580);
 	static_assert(offsetof(GfxWorld, water) == 0x5E0);
+	static_assert(offsetof(GfxWorld, vbloom) == 0x1640);
+	static_assert(offsetof(GfxWorld, vcolor) == 0x1BB0);
 	static_assert(offsetof(GfxWorld, unknown2038) == 0x2038);
 	static_assert(sizeof(GfxWorld) == 0x2040);
 	static_assert(sizeof(cLeafBrushNode_s) == 0x18);

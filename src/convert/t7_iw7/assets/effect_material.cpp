@@ -154,6 +154,7 @@ namespace zonetool::t7
 			bake::effect_material_def def{};
 			def.source = material;
 			def.frame_blend = (elem->atlas.behavior & atlas_blend) != 0;
+			def.old_hdr_scale = g.old_hdr_scale;
 			const auto blend_suffix = def.frame_blend ? "_fb"s : ""s;
 
 			auto key = base;

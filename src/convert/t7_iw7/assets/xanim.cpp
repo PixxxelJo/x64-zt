@@ -12,7 +12,7 @@ namespace zonetool::t7
 	{
 		namespace xanim
 		{
-			zonetool::iw7::XAnimParts* convert(XAnimParts* asset, utils::memory::allocator& allocator)
+			zonetool::iw7::XAnimParts* convert(XAnimParts* asset, utils::memory::allocator& allocator, const bool force_loop)
 			{
 				const auto new_asset = allocator.allocate<zonetool::iw7::XAnimParts>();
 
@@ -27,7 +27,7 @@ namespace zonetool::t7
 				new_asset->numframes = asset->numframes;
 
 				new_asset->flags = 0;
-				if (asset->bLoop)
+				if (asset->bLoop || force_loop)
 				{
 					new_asset->flags |= zonetool::iw7::ANIM_LOOP;
 				}
@@ -63,88 +63,170 @@ namespace zonetool::t7
 
 				if (asset->dataShortCount)
 				{
-					new_asset->dataShort = allocator.allocate_array<short>(asset->dataShortCount);
 					new_asset->randomDataShort = allocator.allocate_array<short>(asset->randomDataShortCount);
-
-					std::memcpy(new_asset->dataShort, asset->dataShort, sizeof(short) * asset->dataShortCount);
 					std::memcpy(new_asset->randomDataShort, asset->randomDataShort, sizeof(short) * asset->randomDataShortCount);
 
-					short* newData = new_asset->dataShort;
 					short* newRandom = new_asset->randomDataShort;
 					short* data = asset->dataShort;
 					short* random = asset->randomDataShort;
 
-					const short* const dataEnd = new_asset->dataShort + asset->dataShortCount;
+					const short* const dataEnd = asset->dataShort + asset->dataShortCount;
 					const short* const randomEnd = new_asset->randomDataShort + asset->randomDataShortCount;
+
+					std::vector<short> out_data_short;
+					out_data_short.reserve(asset->dataShortCount);
+					std::vector<std::uint16_t> out_indices;
 
 					auto overflowed = false;
 
-					auto readConvert = [&](short*& dst, short*& src, const short* end, uint32_t count)
+					auto convert_random = [&](uint32_t count)
 					{
-						if (static_cast<uint32_t>(end - dst) < count)
+						if (static_cast<uint32_t>(randomEnd - newRandom) < count)
 						{
 							overflowed = true;
 							return;
 						}
 						for (uint32_t i = 0; i < count; ++i)
-							*dst++ = QuatInt16::ToInt16(half_float::half_to_float(*src++));
-					};
-
-					auto readRaw = [&](short*& dst, short*& src, const short* end, uint32_t count = 1)
-					{
-						if (static_cast<uint32_t>(end - dst) < count)
 						{
-							overflowed = true;
-							return;
+							*newRandom++ = QuatInt16::ToInt16(half_float::half_to_float(*random++));
 						}
-						for (uint32_t i = 0; i < count; ++i)
-							*dst++ = *src++;
 					};
 
-					const uint32_t frameSize = (asset->numframes > 255) ? 2 : 1;
+					const bool big_frames = asset->numframes >= 256;
+					const bool repack_pool = big_frames && asset->indexCount == 0;
+					constexpr uint32_t index_pool_threshold = 65;
+					constexpr uint32_t index_checkpoint_stride = 256;
 
-					auto processBoneData = [&](int boneCountIndex, int rotSize)
+					auto process_animated = [&](int boneCountIndex, int rotSize)
 					{
 						for (int i = 0; i < asset->boneCount[boneCountIndex] && !overflowed; ++i)
 						{
-							if (newData >= dataEnd)
+							if (data >= dataEnd)
 							{
 								overflowed = true;
 								break;
 							}
 
-							const uint16_t frameCount = *data;
-							readRaw(newData, data, dataEnd);
+							const uint16_t table_size = static_cast<uint16_t>(*data++);
+							const uint32_t key_count = static_cast<uint32_t>(table_size) + 1u;
+							out_data_short.push_back(static_cast<short>(table_size));
 
-							if (frameSize == 2)
-								readRaw(newData, data, dataEnd, frameCount + 1);
+							if (big_frames)
+							{
+								if (repack_pool)
+								{
+									if (static_cast<uint32_t>(dataEnd - data) < key_count)
+									{
+										overflowed = true;
+										break;
+									}
+									if (key_count >= index_pool_threshold)
+									{
+										const uint32_t nchk = ((key_count - 2u) / index_checkpoint_stride) + 2u;
+										for (uint32_t k = 0; k < nchk; ++k)
+										{
+											const uint32_t idx = std::min<uint32_t>(k * index_checkpoint_stride, key_count - 1u);
+											out_data_short.push_back(data[idx]);
+										}
+										for (uint32_t k = 0; k < key_count; ++k)
+										{
+											out_indices.push_back(static_cast<uint16_t>(data[k]));
+										}
+									}
+									else
+									{
+										for (uint32_t k = 0; k < key_count; ++k)
+										{
+											out_data_short.push_back(data[k]);
+										}
+									}
+									data += key_count;
+								}
+								else
+								{
+									const uint32_t inline_count = key_count >= index_pool_threshold
+										? (((key_count - 2u) / index_checkpoint_stride) + 2u)
+										: key_count;
+									if (static_cast<uint32_t>(dataEnd - data) < inline_count)
+									{
+										overflowed = true;
+										break;
+									}
+									for (uint32_t k = 0; k < inline_count; ++k)
+									{
+										out_data_short.push_back(*data++);
+									}
+								}
+							}
 
-							for (int f = 0; f < frameCount + 1 && !overflowed; ++f)
-								readConvert(newRandom, random, randomEnd, rotSize);
+							if (rotSize > 0)
+							{
+								convert_random(key_count * static_cast<uint32_t>(rotSize));
+							}
 						}
 					};
 
-					processBoneData(TwoDRotatedBoneCount, 2);
-					processBoneData(NormalRotatedBoneCount, 4);
+					process_animated(TwoDRotatedBoneCount, 2);
+					process_animated(NormalRotatedBoneCount, 4);
 
-					auto processStaticBoneData = [&](int boneCountIndex, int rotSize)
+					auto process_static = [&](int boneCountIndex, int rotSize)
 					{
-						for (int i = 0; i < asset->boneCount[boneCountIndex] && !overflowed; ++i)
-							readConvert(newData, data, dataEnd, rotSize);
+						const uint32_t total = static_cast<uint32_t>(asset->boneCount[boneCountIndex]) * static_cast<uint32_t>(rotSize);
+						if (static_cast<uint32_t>(dataEnd - data) < total)
+						{
+							overflowed = true;
+							return;
+						}
+						for (uint32_t i = 0; i < total; ++i)
+						{
+							out_data_short.push_back(QuatInt16::ToInt16(half_float::half_to_float(*data++)));
+						}
 					};
 
-					processStaticBoneData(TwoDStaticRotatedBoneCount, 2);
-					processStaticBoneData(NormalStaticRotatedBoneCount, 4);
+					process_static(TwoDStaticRotatedBoneCount, 2);
+					process_static(NormalStaticRotatedBoneCount, 4);
+
+					process_animated(NormalTranslatedBoneCount, 0);
+					process_animated(PreciseTranslatedBoneCount, 0);
+
+					if (!overflowed && data != dataEnd)
+					{
+						while (data < dataEnd)
+						{
+							out_data_short.push_back(*data++);
+						}
+					}
 
 					if (overflowed)
 					{
 						ZONETOOL_WARNING("xanim \"%s\" has unexpected short data, dumping it unconverted", asset->name);
 
+						new_asset->dataShort = allocator.allocate_array<short>(asset->dataShortCount);
 						std::memcpy(new_asset->dataShort, asset->dataShort, sizeof(short) * asset->dataShortCount);
 						std::memcpy(new_asset->randomDataShort, asset->randomDataShort, sizeof(short) * asset->randomDataShortCount);
+						new_asset->indices.data = reinterpret_cast<void*>(asset->indices.data);
+					}
+					else
+					{
+						new_asset->dataShortCount = static_cast<unsigned short>(out_data_short.size());
+						new_asset->dataShort = allocator.allocate_array<short>(out_data_short.size());
+						std::memcpy(new_asset->dataShort, out_data_short.data(), sizeof(short) * out_data_short.size());
+						if (!out_indices.empty())
+						{
+							new_asset->indexCount = static_cast<unsigned int>(out_indices.size());
+							new_asset->indices._2 = allocator.allocate_array<unsigned short>(out_indices.size());
+							std::memcpy(new_asset->indices._2, out_indices.data(), sizeof(unsigned short) * out_indices.size());
+						}
+						else
+						{
+							new_asset->indices.data = reinterpret_cast<void*>(asset->indices.data);
+						}
 					}
 				}
-				new_asset->indices.data = reinterpret_cast<void*>(asset->indices.data);
+				else
+				{
+					new_asset->indices.data = reinterpret_cast<void*>(asset->indices.data);
+				}
 
 				new_asset->notify = allocator.allocate_array<zonetool::iw7::XAnimNotifyInfo>(new_asset->notifyCount);
 				for (auto i = 0; i < asset->notifyCount; i++)
@@ -156,15 +238,77 @@ namespace zonetool::t7
 				static_assert(sizeof(XAnimPartTrans) == sizeof(zonetool::iw7::XAnimPartTrans));
 				static_assert(sizeof(XAnimDeltaPartQuat2) == sizeof(zonetool::iw7::XAnimDeltaPartQuat2));
 				static_assert(sizeof(XAnimDeltaPartQuat) == sizeof(zonetool::iw7::XAnimDeltaPartQuat));
-				REINTERPRET_CAST_SAFE(deltaPart);
+				if (asset->deltaPart)
+				{
+					auto* delta = allocator.allocate<zonetool::iw7::XAnimDeltaPart>();
+					delta->trans = reinterpret_cast<zonetool::iw7::XAnimPartTrans*>(asset->deltaPart->trans);
+					const std::size_t idx_size = asset->numframes >= 256 ? sizeof(unsigned short) : sizeof(unsigned char);
+					if (asset->deltaPart->quat2)
+					{
+						const auto* src_q = reinterpret_cast<const zonetool::iw7::XAnimDeltaPartQuat2*>(asset->deltaPart->quat2);
+						const auto alloc_sz = src_q->size ? (sizeof(zonetool::iw7::XAnimDeltaPartQuat2) + (src_q->size + 1u) * idx_size) : sizeof(zonetool::iw7::XAnimDeltaPartQuat2);
+						auto* dst_q = reinterpret_cast<zonetool::iw7::XAnimDeltaPartQuat2*>(allocator.allocate_array<char>(alloc_sz));
+						std::memcpy(dst_q, src_q, alloc_sz);
+						if (!dst_q->size)
+						{
+							for (auto c = 0; c < 2; ++c)
+							{
+								dst_q->u.frame0[c] = QuatInt16::ToInt16(half_float::half_to_float(src_q->u.frame0[c]));
+							}
+						}
+						else if (src_q->u.frames.frames)
+						{
+							const auto count = src_q->size + 1u;
+							auto* dst_frames = allocator.allocate_array<short[2]>(count);
+							for (auto f = 0u; f < count; ++f)
+							{
+								for (auto c = 0; c < 2; ++c)
+								{
+									dst_frames[f][c] = QuatInt16::ToInt16(half_float::half_to_float(src_q->u.frames.frames[f][c]));
+								}
+							}
+							dst_q->u.frames.frames = dst_frames;
+						}
+						delta->quat2 = dst_q;
+					}
+					if (asset->deltaPart->quat)
+					{
+						const auto* src_q = reinterpret_cast<const zonetool::iw7::XAnimDeltaPartQuat*>(asset->deltaPart->quat);
+						const auto alloc_sz = src_q->size ? (sizeof(zonetool::iw7::XAnimDeltaPartQuat) + (src_q->size + 1u) * idx_size) : sizeof(zonetool::iw7::XAnimDeltaPartQuat);
+						auto* dst_q = reinterpret_cast<zonetool::iw7::XAnimDeltaPartQuat*>(allocator.allocate_array<char>(alloc_sz));
+						std::memcpy(dst_q, src_q, alloc_sz);
+						if (!dst_q->size)
+						{
+							for (auto c = 0; c < 4; ++c)
+							{
+								dst_q->u.frame0[c] = QuatInt16::ToInt16(half_float::half_to_float(src_q->u.frame0[c]));
+							}
+						}
+						else if (src_q->u.frames.frames)
+						{
+							const auto count = src_q->size + 1u;
+							auto* dst_frames = allocator.allocate_array<short[4]>(count);
+							for (auto f = 0u; f < count; ++f)
+							{
+								for (auto c = 0; c < 4; ++c)
+								{
+									dst_frames[f][c] = QuatInt16::ToInt16(half_float::half_to_float(src_q->u.frames.frames[f][c]));
+								}
+							}
+							dst_q->u.frames.frames = dst_frames;
+						}
+						delta->quat = dst_q;
+					}
+					new_asset->deltaPart = delta;
+				}
 
 				return new_asset;
 			}
 
-			void dump(XAnimParts* asset)
+			void dump(XAnimParts* asset, const bool force_loop)
 			{
 				utils::memory::allocator allocator;
-				const auto converted_asset = convert(asset, allocator);
+				const auto converted_asset = convert(asset, allocator, force_loop);
 				zonetool::iw7::xanim_parts::dump(converted_asset);
 			}
 		}

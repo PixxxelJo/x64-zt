@@ -662,6 +662,10 @@ namespace zonetool::t7
 
 				void generate_init_rotation3d_module(convert_context& ctx, std::vector<i7::ParticleModuleDef>& modules)
 				{
+					if (ctx.elem->elemType == FX_ELEM_TYPE_TAIL || ctx.elem->elemType == FX_ELEM_TYPE_LINE)
+					{
+						return;
+					}
 					const auto* elem = ctx.elem;
 					auto any = false;
 					for (auto i = 0; i < 3; i++)
@@ -1277,7 +1281,7 @@ namespace zonetool::t7
 
 					if (elem->fadeInRange.amplitude != 0.0f || elem->fadeOutRange.amplitude != 0.0f)
 					{
-						ZONETOOL_INFO("effect \"%s\": element %d fades by camera distance: in [%g, %g], out [%g, %g] (spawns past the middles)",
+						ZONETOOL_INFO("effect \"%s\": element %d camera fades: far [%g, %g], near [%g, %g] (far range capped at max; near fade dropped)",
 							ctx.effect->name, ctx.elem_index, elem->fadeInRange.base, elem->fadeInRange.base + elem->fadeInRange.amplitude,
 							elem->fadeOutRange.base, elem->fadeOutRange.base + elem->fadeOutRange.amplitude);
 					}
@@ -1288,18 +1292,12 @@ namespace zonetool::t7
 						emitter->spawnRangeSq.min = range_min * range_min;
 						emitter->spawnRangeSq.max = range_max * range_max;
 					}
-					if ((elem->fadeInRange.amplitude != 0.0f || elem->fadeOutRange.amplitude != 0.0f) && !light_part)
+					if (elem->fadeInRange.amplitude != 0.0f && !light_part)
 					{
 						auto range_min = std::sqrt(emitter->spawnRangeSq.min);
 						auto range_max = emitter->spawnRangeSq.max > 0.0f ? std::sqrt(emitter->spawnRangeSq.max) : 1.0e6f;
-						if (elem->fadeInRange.amplitude != 0.0f)
-						{
-							range_min = std::max(range_min, elem->fadeInRange.base + elem->fadeInRange.amplitude * 0.5f);
-						}
-						if (elem->fadeOutRange.amplitude != 0.0f)
-						{
-							range_max = std::min(range_max, elem->fadeOutRange.base + elem->fadeOutRange.amplitude * 0.5f);
-						}
+						range_max = std::min(range_max, elem->fadeInRange.base + elem->fadeInRange.amplitude);
+						range_min = std::min(range_min, range_max);
 						emitter->spawnRangeSq.min = range_min * range_min;
 						emitter->spawnRangeSq.max = range_max * range_max;
 					}

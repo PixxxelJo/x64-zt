@@ -661,7 +661,7 @@ namespace zonetool::t7
 						p.effect = bo3_key;
 						for (auto c = 0; c < 3; c++)
 						{
-							p.origin[c] = inst.placement.origin[c] + wc[c] * inst.placement.scale + wn[c] * 0.35f;
+							p.origin[c] = inst.placement.origin[c] + wc[c] * inst.placement.scale - wn[c] * 0.50f;
 						}
 						const float left[3] = { -wu[0], -wu[1], -wu[2] };
 						constexpr float rad_to_deg = 180.0f / 3.14159265358979f;

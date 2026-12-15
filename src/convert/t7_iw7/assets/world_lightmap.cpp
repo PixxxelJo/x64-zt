@@ -1802,8 +1802,8 @@ namespace zonetool::t7
 				{
 					for (auto c = 0; c < 3; c++)
 					{
-						rgba[i * 4 + c] = ambient[i * 3 + c] * map::bo3_light_scale;
-						rgba[(texel_count + i) * 4 + c] = directional[i * 3 + c] * map::bo3_light_scale;
+						rgba[i * 4 + c] = ambient[i * 3 + c] * map::bo3_light_scale * 1.15f;
+						rgba[(texel_count + i) * 4 + c] = directional[i * 3 + c] * map::bo3_light_scale * 1.15f;
 					}
 					rgba[i * 4 + 3] = 1.0f;
 					rgba[(texel_count + i) * 4 + 3] = 1.0f;

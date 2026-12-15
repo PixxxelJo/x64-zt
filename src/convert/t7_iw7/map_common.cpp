@@ -14,6 +14,7 @@
 #include "map_entities.hpp"
 #include "assets/xmodel.hpp"
 #include "assets/xmodel_mesh.hpp"
+#include "assets/xanim.hpp"
 
 #include <utils/io.hpp>
 #include <utils/string.hpp>
@@ -183,6 +184,28 @@ namespace zonetool::t7
 							continue;
 						}
 						add(entry_model);
+						if (entry_model->name)
+						{
+							for (const auto& companion : supercar_companions(entry_model->name))
+							{
+								add(find_asset<XModel>(ASSET_TYPE_XMODEL, companion.data()));
+							}
+						}
+					}
+					static const std::regex bundle_key(R"re("scriptbundlename" "([^"]*)")re");
+					for (std::sregex_iterator e(ents.begin(), ents.end(), entity_block), end; e != end; ++e)
+					{
+						const auto entity = e->str();
+						if (entity.find("\"classname\" \"scriptbundle_scene\"") == std::string::npos
+							|| entity.find("\"auto-run\" \"play\"") == std::string::npos)
+						{
+							continue;
+						}
+						std::smatch bundle;
+						if (std::regex_search(entity, bundle, bundle_key))
+						{
+							add(resolve_scriptbundle_scene(bundle[1].str()).model);
+						}
 					}
 					for (const auto& name : missing)
 					{
@@ -602,6 +625,33 @@ namespace zonetool::t7
 					return {};
 				}
 
+				GfxVCOLORGPU vcolor{};
+				auto apply_vcolor = false;
+				if (gfx_world)
+				{
+					vcolor = gfx_world->vcolor[lighting_state()];
+					apply_vcolor = vcolor.vLumaM[3] > 0.0f;
+					if (!apply_vcolor && gfx_world->sunVolumes && gfx_world->sunVolumeCount > 0)
+					{
+						vcolor = gfx_world->sunVolumes[main_sun_volume(gfx_world)].vcolorSUN[lighting_state()];
+						apply_vcolor = vcolor.vLumaM[3] > 0.0f;
+					}
+				}
+				const auto rec709_decode = [](const float v)
+				{
+					return v <= 0.081f ? v * (1.0f / 4.5f) : std::pow((v + 0.099f) / 1.099f, 1.0f / 0.45f);
+				};
+				const auto rec709_encode = [](const float v)
+				{
+					const auto c = std::clamp(v, 0.0f, 1.0f);
+					return c <= 0.018f ? c * 4.5f : (1.099f * std::pow(c, 0.45f) - 0.099f);
+				};
+				const auto smoothstep_norm = [](const float t)
+				{
+					const auto s = std::clamp(t, 0.0f, 1.0f);
+					return s * s * (3.0f - 2.0f * s);
+				};
+
 				std::vector<std::uint8_t> clut(32u * 32u * 32u * 4u, 255u);
 				for (auto sl = 0u; sl < 32u; sl++)
 				{
@@ -609,7 +659,48 @@ namespace zonetool::t7
 					{
 						for (auto tx = 0u; tx < 32u; tx++)
 						{
-							const auto rgb = read_atlas(sl * 32u + tx, y0 + ty);
+							auto rgb = read_atlas(sl * 32u + tx, y0 + ty);
+							if (apply_vcolor)
+							{
+								const float srgb[3] = { rgb[0] / 255.0f, rgb[1] / 255.0f, rgb[2] / 255.0f };
+								const float luma = srgb[0] * vcolor.vLumaM[0] + srgb[1] * vcolor.vLumaM[1] + srgb[2] * vcolor.vLumaM[2];
+								const float t0 = std::clamp(luma * vcolor.vRangeM[0] + vcolor.vRangeA[0], 0.0f, 1.0f);
+								const float t1 = std::clamp(luma * vcolor.vRangeM[2] + vcolor.vRangeA[2], 0.0f, 1.0f)
+									* std::clamp(luma * vcolor.vRangeM[3] + vcolor.vRangeA[3], 0.0f, 1.0f);
+								const float t2 = std::clamp(luma * vcolor.vRangeM[1] + vcolor.vRangeA[1], 0.0f, 1.0f);
+								float w[3] = { smoothstep_norm(t0), smoothstep_norm(t1), smoothstep_norm(t2) };
+								const float w_sum = w[0] + w[1] + w[2];
+								if (w_sum > 1e-6f)
+								{
+									w[0] /= w_sum;
+									w[1] /= w_sum;
+									w[2] /= w_sum;
+								}
+								const float lin[3] = { rec709_decode(srgb[0]), rec709_decode(srgb[1]), rec709_decode(srgb[2]) };
+								const vec4_t* mtx_s[3] = { &vcolor.vMtxSR, &vcolor.vMtxSG, &vcolor.vMtxSB };
+								const vec4_t* mtx_m[3] = { &vcolor.vMtxMR, &vcolor.vMtxMG, &vcolor.vMtxMB };
+								const vec4_t* mtx_h[3] = { &vcolor.vMtxHR, &vcolor.vMtxHG, &vcolor.vMtxHB };
+								const vec4_t* mix[3] = { &vcolor.vMixR, &vcolor.vMixG, &vcolor.vMixB };
+								float g[3]{};
+								for (auto c = 0; c < 3; c++)
+								{
+									const auto& ms = *mtx_s[c];
+									const auto& mm = *mtx_m[c];
+									const auto& mh = *mtx_h[c];
+									const float s = lin[0] * ms[0] + lin[1] * ms[1] + lin[2] * ms[2] + ms[3];
+									const float m = lin[0] * mm[0] + lin[1] * mm[1] + lin[2] * mm[2] + mm[3];
+									const float h = lin[0] * mh[0] + lin[1] * mh[1] + lin[2] * mh[2] + mh[3];
+									const float combined = std::clamp(s * w[0] + m * w[1] + h * w[2], 0.0f, 1.0f);
+									g[c] = combined > 0.0f ? std::pow(combined, (*mix[c])[3]) : 0.0f;
+								}
+								for (auto c = 0; c < 3; c++)
+								{
+									const auto& mx = *mix[c];
+									const float mixed = std::clamp(g[0] * mx[0] + g[1] * mx[1] + g[2] * mx[2], 0.0f, 1.0f);
+									const float lin2 = lin[c] + vcolor.vLumaM[3] * (mixed - lin[c]);
+									rgb[c] = static_cast<std::uint8_t>(std::clamp(std::lround(rec709_encode(lin2) * 255.0f), 0l, 255l));
+								}
+							}
 							std::uint32_t coords[3]{};
 							coords[axis_tx] = tx;
 							coords[axis_ty] = ty;
@@ -643,8 +734,9 @@ namespace zonetool::t7
 				image.name = clut_name.data();
 				zonetool::iw7::gfx_image::dump(&image);
 
-				ZONETOOL_INFO("lut: wrote 32x32x32 CLUT %s from %s row %u (axes tx=%d ty=%d sl=%d; mid=%u/%u/%u)",
-					clut_name.data(), lut_img->name, lut_index, axis_tx, axis_ty, axis_sl, clut[mid], clut[mid + 1], clut[mid + 2]);
+				ZONETOOL_INFO("lut: wrote 32x32x32 CLUT %s from %s row %u (axes tx=%d ty=%d sl=%d; mid=%u/%u/%u%s)",
+					clut_name.data(), lut_img->name, lut_index, axis_tx, axis_ty, axis_sl, clut[mid], clut[mid + 1], clut[mid + 2],
+					apply_vcolor ? "; +vcolor" : "");
 				return clut_name;
 			}
 
@@ -659,7 +751,7 @@ namespace zonetool::t7
 				overrides += "r_EVCompGrayReference \"0.26\"\n";
 				overrides += "tonemapGrainStrength \"0\"\n";
 				overrides += "veilStrength \"0.04\"\n";
-				overrides += "r_ssaoStrength \"0.45\"\n";
+				overrides += "r_ssaoStrength \"0.25\"\n";
 				overrides += "sunshadowSoftness \"0.5\"\n";
 
 				if (gfx_world && gfx_world->worldFogVolumes && gfx_world->worldFogVolumeCount > 0)
@@ -753,9 +845,10 @@ namespace zonetool::t7
 				return overrides;
 			}
 
-			std::vector<std::string> dump_mp_level(const std::string& map, const std::string& bsp, const std::string& compass_material)
+			std::vector<std::string> dump_mp_level(const std::string& map, const std::string& bsp, const std::string& compass_material,
+				const std::vector<std::string>& fxanim_anims)
 			{
-				zonetool::iw7::level_builder::dump_net_const_strings();
+				zonetool::iw7::level_builder::dump_net_const_strings(fxanim_anims);
 
 				std::string ents_text;
 				auto ents_path = bsp + ".ents";
@@ -791,6 +884,10 @@ namespace zonetool::t7
 				const auto script = std::format("scripts/mp/maps/{}/{}", map, map);
 				std::string map_gsc;
 				map_gsc += "main()\n{\n";
+				for (const auto& anim : fxanim_anims)
+				{
+					map_gsc += std::format("    precachempanim( \"{}\" );\n", anim);
+				}
 				map_gsc += std::format("    scripts\\mp\\maps\\{}\\gen\\{}_art::main();\n", map, map);
 				map_gsc += "    scripts\\mp\\load::main();\n";
 				if (!compass_material.empty())
@@ -801,6 +898,14 @@ namespace zonetool::t7
 				map_gsc += "    game[\"defenders\"] = \"axis\";\n";
 				map_gsc += "    game[\"allies_outfit\"] = \"urban\";\n";
 				map_gsc += "    game[\"axis_outfit\"] = \"woodland\";\n";
+				if (!fxanim_anims.empty())
+				{
+					map_gsc += "    foreach ( ent in getentarray( \"t7_fxanim\", \"targetname\" ) )\n";
+					map_gsc += "    {\n";
+					map_gsc += "        if ( isdefined( ent.script_noteworthy ) )\n";
+					map_gsc += "            ent scriptmodelplayanim( ent.script_noteworthy );\n";
+					map_gsc += "    }\n";
+				}
 				map_gsc += "}\n";
 				zonetool::iw7::level_builder::dump_script(script, map_gsc);
 
@@ -1070,13 +1175,35 @@ namespace zonetool::t7
 
 			if (gfx_world && !zombies_map(gfx_world->name))
 			{
+				std::vector<std::string> fxanim_anims;
+				std::set<XAnimParts*> anims_seen;
+				for (const auto& e : ents)
+				{
+					if (!e.is("classname", "scriptbundle_scene") || !e.is("auto-run", "play"))
+					{
+						continue;
+					}
+					const auto* bundle = e.get("scriptbundlename");
+					if (!bundle)
+					{
+						continue;
+					}
+					if (const auto spawn = resolve_scriptbundle_scene(*bundle); spawn.model && spawn.anim && anims_seen.insert(spawn.anim).second)
+					{
+						xanim::dump(spawn.anim, true);
+						fxanim_anims.emplace_back(spawn.anim->name);
+						map_rows.emplace_back("xanim," + std::string(spawn.anim->name));
+					}
+				}
+				std::ranges::sort(fxanim_anims);
+
 				const auto iw7_map = map_name(gfx_world->name);
 				const auto compass_mat = dump_compass_material(t7_map_name(gfx_world->name), iw7_map);
 				if (!compass_mat.empty())
 				{
 					map_rows.emplace_back("material," + compass_mat);
 				}
-				const auto level_rows = dump_mp_level(iw7_map, bsp_name(gfx_world->name), compass_mat);
+				const auto level_rows = dump_mp_level(iw7_map, bsp_name(gfx_world->name), compass_mat, fxanim_anims);
 				map_rows.insert(map_rows.end(), level_rows.begin(), level_rows.end());
 			}
 
@@ -1229,6 +1356,75 @@ namespace zonetool::t7
 				}
 				return techsets;
 			}
+		}
+
+		scene_spawn resolve_scriptbundle_scene(const std::string& name)
+		{
+			scene_spawn out{};
+			const auto* bundle = find_asset<ScriptBundle>(ASSET_TYPE_SCRIPTBUNDLE, name.data());
+			if (!bundle)
+			{
+				return out;
+			}
+			const auto scan_kvps = [&](const ScriptBundleKVP* kvps, const std::uint32_t count)
+			{
+				for (auto i = 0u; kvps && i < count; i++)
+				{
+					const auto* key = SL_ConvertToString(kvps[i].key);
+					if (!key)
+					{
+						continue;
+					}
+					if (std::strcmp(key, "model") == 0 && !out.model)
+					{
+						if (kvps[i].type == SCRIPTBUNDLE_VALUE_XMODEL && kvps[i].asset.model)
+						{
+							out.model = kvps[i].asset.model;
+						}
+						else if (const auto* val = SL_ConvertToString(kvps[i].value))
+						{
+							out.model = find_asset<XModel>(ASSET_TYPE_XMODEL, val);
+						}
+					}
+					else if (std::strcmp(key, "mainanim") == 0 && !out.anim)
+					{
+						if ((kvps[i].type == SCRIPTBUNDLE_VALUE_XANIM || kvps[i].type == SCRIPTBUNDLE_VALUE_XANIM_2) && kvps[i].asset.anim)
+						{
+							out.anim = kvps[i].asset.anim;
+						}
+						else if (const auto* val = SL_ConvertToString(kvps[i].value))
+						{
+							out.anim = find_asset<XAnimParts>(ASSET_TYPE_XANIMPARTS, val);
+						}
+					}
+				}
+			};
+			scan_kvps(bundle->kvps, bundle->kvpCount);
+			for (auto o = 0u; bundle->objects && o < bundle->objectCount; o++)
+			{
+				scan_kvps(bundle->objects[o].kvps, bundle->objects[o].kvpCount);
+			}
+			return out;
+		}
+
+		std::vector<std::string> supercar_companions(const std::string& model_name)
+		{
+			constexpr std::string_view prefix = "veh_t7_tu1_civ_supercar_";
+			if (!model_name.starts_with(prefix) || model_name.find("_hover_parts") != std::string::npos
+				|| model_name.find("_wheel_caps_") != std::string::npos)
+			{
+				return {};
+			}
+			std::vector<std::string> out = { "veh_t7_tu1_civ_supercar_hover_parts" };
+			for (const char* color : { "red", "silver", "blue" })
+			{
+				if (model_name.ends_with(std::string("_") + color))
+				{
+					out.emplace_back(std::string("veh_t7_tu1_civ_supercar_wheel_caps_") + color);
+					break;
+				}
+			}
+			return out;
 		}
 
 		void add_stock_techset_rows(const std::string& zone_name)

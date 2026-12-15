@@ -240,13 +240,12 @@ namespace zonetool::t7
 
 					const auto range = std::max(src.cut_off - src.cut_on, 0.001f);
 					const auto shift_cut_on = is_spot && src.cut_off > src.cut_on + 1.0f
-						&& src.cut_on >= 20.0f && src.cut_on >= 0.20f * src.cut_off;
+						&& src.cut_on >= 20.0f && src.cut_on >= 0.15f * src.cut_off;
 					const auto thin_far_slab = shift_cut_on && src.cut_on >= 0.45f * src.cut_off && range <= 35.0f;
 					float shift_dist = 0.0f;
 					if (thin_far_slab)
 					{
-						const auto standoff = std::min(src.cut_on, 20.0f);
-						shift_dist = src.cut_on - standoff;
+						shift_dist = src.cut_on;
 					}
 					else if (shift_cut_on)
 					{
@@ -304,7 +303,7 @@ namespace zonetool::t7
 						}
 					}
 					auto power_scale = den > 1e-12 ? static_cast<float>(num / den) : (d_att * d_att);
-					const auto ref_near = std::max(12.0f, thin_far_slab ? 20.0f : d_att);
+					const auto ref_near = std::max(12.0f, d_att);
 					const auto peak_cap = static_cast<float>(bo3_peak) * ref_near * ref_near;
 					power_scale = std::min(power_scale, peak_cap);
 					power_scale *= cookie_scale;
