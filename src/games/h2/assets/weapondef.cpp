@@ -61,9 +61,8 @@ namespace zonetool::h2
 			&ADSOverlay::shaderLowRes,
 			&ADSOverlay::shaderEMP,
 			&ADSOverlay::shaderEMPLowRes,
+			&ADSOverlay::unknown20,
 			&ADSOverlay::reticle,
-			&ADSOverlay::xU_01,
-			&ADSOverlay::xU_02,
 			&ADSOverlay::width,
 			&ADSOverlay::height,
 			&ADSOverlay::widthSplitscreen,
@@ -824,6 +823,11 @@ namespace zonetool::h2
 		auto* weapon = mem->allocate<WeaponDef>();
 		json_reflect::read<weapon_fields>(data, *weapon, mem, json_options);
 
+		if (const auto& overlay = data["overlay"]; overlay.contains("xU_02")) // v1 dump layout
+		{
+			weapon->overlay.reticle = std::bit_cast<weapOverlayReticle_t>(overlay["xU_02"].get<float>());
+		}
+
 		read_anim_array(data["szXAnimsRightHanded"], weapon->szXAnimsRightHanded, mem);
 		read_anim_array(data["szXAnimsLeftHanded"], weapon->szXAnimsLeftHanded, mem);
 		read_anim_array(data["szXAnims"], weapon->szXAnims, mem);
@@ -1262,6 +1266,7 @@ namespace zonetool::h2
 		WEAPON_SUBASSET_DEPENDING(overlay.shaderLowRes, ASSET_TYPE_MATERIAL);
 		WEAPON_SUBASSET_DEPENDING(overlay.shaderEMP, ASSET_TYPE_MATERIAL);
 		WEAPON_SUBASSET_DEPENDING(overlay.shaderEMPLowRes, ASSET_TYPE_MATERIAL);
+		WEAPON_SUBASSET_DEPENDING(overlay.unknown20, ASSET_TYPE_MATERIAL);
 
 		WEAPON_SUBASSET_DEPENDING(killIcon, ASSET_TYPE_MATERIAL);
 		WEAPON_SUBASSET_DEPENDING(dpadIcon, ASSET_TYPE_MATERIAL);
@@ -1472,6 +1477,7 @@ namespace zonetool::h2
 		reader.read_asset(ASSET_TYPE_MATERIAL, asset->overlay.shaderLowRes);
 		reader.read_asset(ASSET_TYPE_MATERIAL, asset->overlay.shaderEMP);
 		reader.read_asset(ASSET_TYPE_MATERIAL, asset->overlay.shaderEMPLowRes);
+		reader.read_asset(ASSET_TYPE_MATERIAL, asset->overlay.unknown20);
 		reader.read_asset(ASSET_TYPE_MATERIAL, asset->killIcon);
 		reader.read_asset(ASSET_TYPE_MATERIAL, asset->dpadIcon);
 		reader.read_asset(ASSET_TYPE_MATERIAL, asset->hudProximityWarningIcon);
@@ -2047,6 +2053,7 @@ namespace zonetool::h2
 		WEAPON_SUBASSET(overlay.shaderLowRes, ASSET_TYPE_MATERIAL, Material);
 		WEAPON_SUBASSET(overlay.shaderEMP, ASSET_TYPE_MATERIAL, Material);
 		WEAPON_SUBASSET(overlay.shaderEMPLowRes, ASSET_TYPE_MATERIAL, Material);
+		WEAPON_SUBASSET(overlay.unknown20, ASSET_TYPE_MATERIAL, Material);
 		
 		WEAPON_SUBASSET(killIcon, ASSET_TYPE_MATERIAL, Material);
 		WEAPON_SUBASSET(dpadIcon, ASSET_TYPE_MATERIAL, Material);

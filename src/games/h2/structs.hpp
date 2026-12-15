@@ -3684,9 +3684,8 @@ namespace zonetool::h2
 		Material* shaderLowRes;
 		Material* shaderEMP;
 		Material* shaderEMPLowRes;
+		Material* unknown20;
 		weapOverlayReticle_t reticle;
-		float xU_01;
-		float xU_02;
 		float width;
 		float height;
 		float widthSplitscreen;

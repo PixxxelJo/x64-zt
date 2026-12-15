@@ -731,8 +731,6 @@ namespace zonetool::h1
 				COPY_ASSET(overlay.shaderEMP);
 				COPY_ASSET(overlay.shaderEMPLowRes);
 				COPY_VALUE_CAST(overlay.reticle);
-				new_asset->overlay.xU_01 = 0.f;
-				new_asset->overlay.xU_02 = 0.f;
 				COPY_VALUE(overlay.width);
 				COPY_VALUE(overlay.height);
 				COPY_VALUE(overlay.widthSplitscreen);
