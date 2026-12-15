@@ -893,9 +893,10 @@ namespace zonetool::iw8::converter::iw9::gfximage
 			for (std::size_t col = 0; col < source->width; col++)
 			{
 				const auto* s = src_img->pixels + row * src_img->rowPitch + col * 4;
-				const auto r = to_linear(s[0]);
-				const auto g = to_linear(s[1]);
-				const auto b = to_linear(s[2]);
+				const auto a = s[3] / 255.0f;
+				const auto r = to_linear(s[0]) * a;
+				const auto g = to_linear(s[1]) * a;
+				const auto b = to_linear(s[2]) * a;
 				if (std::max({r, g, b}) > 1e-4f)
 				{
 					sum_rgb[0] += r;
@@ -925,9 +926,10 @@ namespace zonetool::iw8::converter::iw9::gfximage
 			for (std::size_t col = 0; col < source->width; col++)
 			{
 				const auto* s = src_img->pixels + row * src_img->rowPitch + col * 4;
-				const auto r = to_linear(s[0]);
-				const auto g = to_linear(s[1]);
-				const auto b = to_linear(s[2]);
+				const auto a = s[3] / 255.0f;
+				const auto r = to_linear(s[0]) * a;
+				const auto g = to_linear(s[1]) * a;
+				const auto b = to_linear(s[2]) * a;
 				const auto m = std::clamp(std::max({r, g, b}), 0.0f, 1.0f);
 				const auto byte_m = static_cast<std::uint8_t>(std::lround(m * 255.0f));
 				std::memset(dst_mask->pixels + row * dst_mask->rowPitch + col * 4, byte_m, 4);

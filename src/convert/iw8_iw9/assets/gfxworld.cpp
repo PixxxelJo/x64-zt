@@ -594,6 +594,14 @@ namespace zonetool::iw8::converter::iw9
 				}
 			}
 
+			const auto opaque_end = std::stable_partition(materials.begin(), materials.end(), material::world_surface_opaque_depth_merge);
+			const auto opaque_material_count = static_cast<unsigned int>(opaque_end - materials.begin());
+			material_indices.clear();
+			for (auto i = 0u; i < materials.size(); i++)
+			{
+				material_indices.emplace(materials[i], i);
+			}
+
 			std::vector<unsigned char> material_unknown1C(materials.size());
 			std::ranges::transform(materials, material_unknown1C.begin(), material::world_surface_unknown1C);
 
@@ -601,8 +609,10 @@ namespace zonetool::iw8::converter::iw9
 			surfaces.unknown4 = world_surface_count(asset);
 			surfaces.unknown8 = count;
 			surfaces.unknownC = static_cast<unsigned int>(materials.size());
-			surfaces.unknown18 = surfaces.unknownC;
+			surfaces.unknown14 = 0;
+			surfaces.unknown18 = opaque_material_count;
 			surfaces.unknown1C = surfaces.unknownC;
+			surfaces.unknown20 = 0;
 			surfaces.litOpaqueSurfsBegin = 0;
 			surfaces.litOpaqueSurfsEnd = order.trans_begin; // 0x2205911
 			surfaces.unknown2C = order.trans_begin; // 0x4b917e0

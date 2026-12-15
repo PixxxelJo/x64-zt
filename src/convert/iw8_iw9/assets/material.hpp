@@ -33,6 +33,7 @@ namespace zonetool::iw8::converter::iw9::material
 		bool atlas;
 		bool has_fade;
 		bool has_glass_parms;
+		bool opaque_depth_merge;
 		std::vector<stock_texture> textures;
 		std::vector<zonetool::iw9::MaterialConstantDef> constants;
 	};
@@ -41,6 +42,7 @@ namespace zonetool::iw8::converter::iw9::material
 	zonetool::iw9::Material* reference(const Material* asset, utils::memory::allocator& allocator);
 	unsigned char camera_region(const Material* asset);
 	unsigned char world_surface_unknown1C(const Material* asset);
+	bool world_surface_opaque_depth_merge(const Material* asset);
 	zonetool::iw9::Material* convert(const Material* asset, utils::memory::allocator& allocator);
 	void dump(Material* asset);
 	void dump_compass_material(GfxImage* image);

@@ -1668,6 +1668,8 @@ namespace zonetool::iw7::converter::iw8::gfxworld
 		void convert_sun(const GfxWorld* asset, target::GfxWorld* world, utils::memory::allocator& allocator)
 		{
 			world->sun = std::bit_cast<target::sunflare_t>(asset->sun);
+			material::dump_sun(asset->sun.spriteMaterial);
+			material::dump_sun(asset->sun.flareMaterial);
 			world->sun.spriteMaterial = convert_material(asset->sun.spriteMaterial, allocator);
 			world->sun.flareMaterial = convert_material(asset->sun.flareMaterial, allocator);
 		}

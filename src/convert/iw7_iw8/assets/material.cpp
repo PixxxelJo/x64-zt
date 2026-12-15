@@ -30,6 +30,7 @@ namespace zonetool::iw7::converter::iw8::material
 		const char* const blend_sprite_techset_name = "elcq/unlit_6_effect_bad_ta0_802_4_0_1_0_0_0_10000020b_0_0_2_0_0"; // TODO: stock techsets_common_mp techset, convert natively
 		const char* const lit_blend_sprite_techset_name = "elcq/unlit_6_effect_bad_ta0_802_804_0_1_0_0_0_10004020b_0_0_2_0_0"; // TODO: stock vfx_vol_smoke_card techset, convert natively
 		const char* const blend_atlas_sprite_techset_name = "elcq/unlit_6_effect_bad_ta0_802_1004_0_1_0_0_0_10000020b_0_0_2_0_0"; // TODO: stock vfx_particulate_dust_sheet_1 techset, convert natively
+		const char* const sun_techset_name = "unlit_6_effect_bad_ta0_4203_1000004_0_1_0_0_0_100000023_0_0_2_0_0"; // TODO: stock sun techset, convert natively
 		const char* const distortion_sprite_techset_name = "elcq/dist_10_distortion_rpl_ta0_0_2_0_0_0"; // TODO: stock vfx_dist_warp_1 techset, convert natively
 		const char* const distortion_atlas_sprite_techset_name = "elcq/dist_10_distortion_rpl_ta0_0_12_0_0_0"; // TODO: stock vfx_dist_blast_wave_loop_1 techset, convert natively
 		const char* const hud_techset_name = "cust_2_2d_rpl_ta0_0_0_0_0_0"; // TODO: stock compass_map_mp_rust techset, convert natively
@@ -2181,6 +2182,23 @@ namespace zonetool::iw7::converter::iw8::material
 		zonetool::iw8::material::dump(convert_effect(asset, false, false, allocator));
 		add_csv_row("require", is_blend_sprite(asset) ? "techsets_common_base_mp" : "techsets_common_core_mp");
 		add_csv_row("techset", ","s + get_effect_techset_name(asset));
+		add_csv_row("material", asset->name);
+	}
+
+	void dump_sun(Material* asset)
+	{
+		if (!asset || !mark_dumped(ASSET_TYPE_MATERIAL, asset->name))
+		{
+			return;
+		}
+
+		asset = find_loaded(asset);
+
+		utils::memory::allocator allocator;
+		const auto converted = convert_effect(asset, false, false, allocator);
+		converted->techniqueSet->name = sun_techset_name;
+		zonetool::iw8::material::dump(converted);
+		donor_techsets.emplace(sun_techset_name);
 		add_csv_row("material", asset->name);
 	}
 

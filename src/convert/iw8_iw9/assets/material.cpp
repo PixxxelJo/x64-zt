@@ -49,15 +49,19 @@ namespace zonetool::iw8::converter::iw9::material
 		constexpr std::uint64_t masked_flare_techset = 0x649DA555B5E9BAB2;
 
 		std::unordered_set<std::uint64_t> donor_techsets;
+		std::unordered_map<std::uint64_t, const char*> donor_techset_zones;
 		bool needs_smodel_effect_techset = false;
 		bool needs_h1_ocean_techset = false;
 		bool needs_h1_ocean_foam_techset = false;
 		bool needs_world_blend_vc_techset = false;
 		bool needs_world_vertex_alpha_techset = false;
+		bool needs_world_vertex_add_techset = false;
+		bool needs_world_vertex_add_2s_techset = false;
 		std::unordered_set<std::uint64_t> common_techsets;
 		std::unordered_set<std::uint64_t> alpha_test_techsets;
 		std::unordered_set<std::uint64_t> wind_techsets;
 		std::unordered_set<std::uint64_t> two_sided_techsets;
+		std::unordered_set<std::uint64_t> opaque_depth_merge_techsets;
 		std::unordered_set<std::string> dumped_materials;
 
 		std::uint64_t hash_value(const target::XHash hash)
@@ -126,6 +130,11 @@ namespace zonetool::iw8::converter::iw9::material
 				{
 					two_sided_techsets.emplace(hash_value(techset->name));
 				}
+
+				if ((techset->unknown8 & 0x400) != 0 && (techset->unknown10 >> 32) == 2)
+				{
+					opaque_depth_merge_techsets.emplace(hash_value(techset->name));
+				}
 			}
 
 			return hashes;
@@ -162,6 +171,8 @@ namespace zonetool::iw8::converter::iw9::material
 
 			stock.no_cull = (material->surfaceFlags & 0x10000u) != 0;
 			stock.two_sided = stock.no_cull || two_sided_techsets.contains(stock.techset);
+			stock.opaque_depth_merge = stock.camera_region == 0 && stock.sort_key == 2
+				&& opaque_depth_merge_techsets.contains(stock.techset);
 			stock.atlas = material->textureAtlasRowCount > 1 || material->textureAtlasColumnCount > 1;
 			for (auto i = 0; material->constantTable && i < material->constantCount; i++)
 			{
@@ -229,7 +240,8 @@ namespace zonetool::iw8::converter::iw9::material
 		{
 			std::vector<stock_material> materials;
 
-			if (!has_source_world())
+			const auto source_world = has_source_world();
+			if (!source_world)
 			{
 				stock_material_zone = "global_stream_mp";
 				stock_techset_zone = "techsets_global_stream_mp";
@@ -284,6 +296,68 @@ namespace zonetool::iw8::converter::iw9::material
 					auto& stock = materials.emplace_back(make_stock_material(material, map_images));
 					const auto unknown1C = surface_unknown1C.find(techset);
 					stock.world_surface_unknown1C = unknown1C != surface_unknown1C.end() ? unknown1C->second : 63;
+					if (!stock.techset_common)
+					{
+						donor_techset_zones.emplace(techset, stock_techset_zone);
+					}
+				}
+			}
+
+			const auto has_world_alpha_test = std::ranges::any_of(materials, [](const stock_material& stock)
+			{
+				return (stock.material_type & 0xFFF00000) == 0x200000 && stock.alpha_test;
+			});
+			if (source_world && !has_world_alpha_test)
+			{
+				constexpr const char* alpha_test_material_zone = "mp_m_king";
+				constexpr const char* alpha_test_techset_zone = "techsets_mp_m_king";
+				std::unordered_set<std::uint64_t> extra_available;
+				{
+					const auto extra_ts_db = db_create();
+					db_scope extra_ts_scope(*extra_ts_db);
+					if (const auto extra_ts = load_iw9_zone(alpha_test_techset_zone))
+					{
+						extra_available = inline_techset_hashes(*extra_ts);
+					}
+				}
+
+				const auto extra_db = db_create();
+				db_scope extra_scope(*extra_db);
+				if (const auto extra_zone = load_iw9_zone(alpha_test_material_zone))
+				{
+					const auto extra_images = inline_hashes(*extra_zone, target::ASSET_TYPE_IMAGE);
+					const auto extra_unknown1C = stock_world_surface_unknown1C(*extra_zone);
+					for (const auto& asset : extra_zone->assets)
+					{
+						const auto* material = static_cast<const target::Material*>(asset.header);
+						if (asset.referenced || asset.type != target::ASSET_TYPE_MATERIAL
+							|| material->unknown10 == target::MATERIAL_UNKNOWN10_DECAL_VOLUME
+							|| !material->techniqueSet
+							|| (material->unknown10 & 0xFFF00000) != 0x200000)
+						{
+							continue;
+						}
+
+						const auto techset = hash_value(material->techniqueSet->name);
+						if (!common_techsets.contains(techset) && !extra_available.contains(techset))
+						{
+							continue;
+						}
+
+						auto stock = make_stock_material(material, extra_images);
+						if (!stock.alpha_test)
+						{
+							continue;
+						}
+
+						const auto unknown1C = extra_unknown1C.find(techset);
+						stock.world_surface_unknown1C = unknown1C != extra_unknown1C.end() ? unknown1C->second : 62;
+						if (!stock.techset_common)
+						{
+							donor_techset_zones.emplace(techset, alpha_test_techset_zone);
+						}
+						materials.emplace_back(std::move(stock));
+					}
 				}
 			}
 
@@ -608,7 +682,84 @@ namespace zonetool::iw8::converter::iw9::material
 			return has_techset_substring(asset, "iw7_lit_blend_vc");
 		}
 
-		bool is_world_lit_vertex_alpha_material(const Material* asset)
+		struct world_vertex_alpha_state
+		{
+			std::unordered_set<std::string> present;
+			std::unordered_set<std::string> has_alpha;
+		};
+
+		const world_vertex_alpha_state& get_world_vertex_alpha_state()
+		{
+			static const auto state = []()
+			{
+				world_vertex_alpha_state result;
+				db_enum_assets(ASSET_TYPE_GFXWORLD, [&](void* header)
+				{
+					const auto* world = static_cast<const GfxWorld*>(header);
+					if (!world || !world->surfaces.surfaces || !world->surfaces.surfData)
+					{
+						return;
+					}
+
+					std::array<const GfxWorldTransientZone*, 1536> zones{};
+					for (auto i = 0u; i < std::size(world->draw.transientZones) && i < zones.size(); i++)
+					{
+						zones[i] = world->draw.transientZones[i];
+					}
+					db_enum_assets(ASSET_TYPE_GFXWORLD_TRANSIENT_ZONE, [&](void* tz_header)
+					{
+						const auto* tz = static_cast<const GfxWorldTransientZone*>(tz_header);
+						if (tz && tz->transientZoneIndex < zones.size() && (!zones[tz->transientZoneIndex] || !zones[tz->transientZoneIndex]->drawVerts.auxData))
+						{
+							zones[tz->transientZoneIndex] = tz;
+						}
+					});
+
+					for (auto i = 0u; i < world->surfaces.count; i++)
+					{
+						const auto& surface = world->surfaces.surfaces[i];
+						if (!surface.material || !surface.material->name)
+						{
+							continue;
+						}
+
+						result.present.emplace(surface.material->name);
+						if (result.has_alpha.contains(surface.material->name) || surface.transientZone >= zones.size()
+							|| surface.surfDataIndex >= world->surfaces.surfDataCount)
+						{
+							continue;
+						}
+
+						const auto* tz = zones[surface.transientZone];
+						const auto& source = world->surfaces.surfData[surface.surfDataIndex];
+						if (!tz || source.transientZone != surface.transientZone || !source.colorOffset
+							|| !tz->drawVerts.auxData || !tz->drawVerts.indices || !surface.tris.triCount
+							|| surface.tris.baseIndex + 3ull * surface.tris.triCount > tz->drawVerts.indexCount)
+						{
+							continue;
+						}
+
+						const auto stride = std::max(1u, (source.layerCount + 3u) / 4u) * 4ull;
+						const auto index_count = 3u * surface.tris.triCount;
+						for (auto k = 0u; k < index_count; k++)
+						{
+							const auto vert_index = tz->drawVerts.indices[surface.tris.baseIndex + k];
+							const auto offset = source.colorOffset + stride * vert_index;
+							if (offset + 4 <= tz->drawVerts.auxDataSize
+								&& static_cast<unsigned char>(tz->drawVerts.auxData[offset + 3]) < 255)
+							{
+								result.has_alpha.emplace(surface.material->name);
+								break;
+							}
+						}
+					}
+				});
+				return result;
+			}();
+			return state;
+		}
+
+		bool is_world_lit_bad_techset(const Material* asset)
 		{
 			if (!asset || !asset->techniqueSet || !asset->techniqueSet->name || is_water_material(asset))
 			{
@@ -627,6 +778,37 @@ namespace zonetool::iw8::converter::iw9::material
 				&& name.substr(slash + 1).starts_with("lit_") && name.find("_bad_") != std::string_view::npos;
 		}
 
+		bool has_non_default_mask_texture(const Material* asset)
+		{
+			for (auto i = 0; asset && asset->textureTable && i < asset->textureCount; i++)
+			{
+				const auto& texture = asset->textureTable[i];
+				if (texture.index == MATERIAL_TEXTURE_LAYER_MASK && texture.image && texture.image->name
+					&& std::string_view(texture.image->name) != "$white")
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		bool is_opaque_world_lit_bad_material(const Material* asset)
+		{
+			if (!is_world_lit_bad_techset(asset) || !asset->name || has_non_default_mask_texture(asset))
+			{
+				return false;
+			}
+
+			const auto& state = get_world_vertex_alpha_state();
+			return state.present.contains(asset->name) && !state.has_alpha.contains(asset->name);
+		}
+
+		bool is_world_lit_vertex_alpha_material(const Material* asset)
+		{
+			return is_world_lit_bad_techset(asset) && !is_opaque_world_lit_bad_material(asset);
+		}
+
 		bool is_world_unlit_vertex_color_material(const Material* asset)
 		{
 			if (!has_techset_substring(asset, "tw/iw7_unlit_"))
@@ -638,10 +820,42 @@ namespace zonetool::iw8::converter::iw9::material
 			return name.ends_with("_vc") || name.find("_vc_") != std::string_view::npos;
 		}
 
+		bool is_world_vertex_add_two_sided(const Material* asset)
+		{
+			return (get_techset_features(asset) & TECHSET_FEATURE_TWO_SIDED) != 0 || has_techset_substring(asset, "_2s");
+		}
+
+		bool uses_world_vertex_add_techset(const Material* asset, const std::uint64_t stock_techset)
+		{
+			return stock_techset == world_vertex_alpha_donor_techset
+				&& is_world_unlit_vertex_color_material(asset) && is_unlit_additive_material(asset);
+		}
+
 		bool uses_world_vertex_alpha_techset(const Material* asset, const std::uint64_t stock_techset)
 		{
 			return stock_techset == world_vertex_alpha_donor_techset
-				&& (is_world_lit_vertex_alpha_material(asset) || is_world_unlit_vertex_color_material(asset));
+				&& (is_world_lit_vertex_alpha_material(asset)
+					|| (is_world_unlit_vertex_color_material(asset) && !is_unlit_additive_material(asset)));
+		}
+
+		unsigned char converted_sort_key(const Material* asset, const stock_material& stock, const bool world_blend_vc)
+		{
+			if (world_blend_vc || (stock.material_type & 0xFFFF0000) == 0x400000 || !asset->techniqueSet)
+			{
+				return stock.sort_key;
+			}
+
+			if (stock.camera_region == 0 && stock.sort_key == 2 && is_opaque_world_lit_bad_material(asset))
+			{
+				return stock.sort_key;
+			}
+
+			if (stock.camera_region == 1 && asset->sortKey < 24)
+			{
+				return stock.sort_key >= 24 ? stock.sort_key : static_cast<unsigned char>(26);
+			}
+
+			return asset->sortKey;
 		}
 
 		bool has_distance_fade(const Material* asset)
@@ -686,6 +900,11 @@ namespace zonetool::iw8::converter::iw9::material
 			return hash_value(target::xhash("iw8_iw9_world_vertex_alpha"));
 		}
 
+		std::uint64_t world_vertex_add_techset_hash(const bool two_sided)
+		{
+			return hash_value(target::xhash(two_sided ? "iw8_iw9_world_vertex_add_2s" : "iw8_iw9_world_vertex_add"));
+		}
+
 		const stock_material* find_stock_material(const Material* asset, const std::map<int, const GfxImage*>& textures)
 		{
 			if (is_smodel_unlit_add_effect(asset))
@@ -722,7 +941,8 @@ namespace zonetool::iw8::converter::iw9::material
 				}
 			}
 
-			if (is_world_lit_vertex_alpha_material(asset))
+			if (is_world_lit_vertex_alpha_material(asset)
+				|| (is_world_unlit_vertex_color_material(asset) && is_unlit_additive_material(asset)))
 			{
 				for (const auto& stock : stock_materials())
 				{
@@ -736,18 +956,19 @@ namespace zonetool::iw8::converter::iw9::material
 			const auto type = convert_material_type(asset->materialType);
 			const auto multiply = is_multiply_material(asset);
 			const auto unlit_add = is_unlit_additive_material(asset);
+			const auto opaque_world_bad = is_opaque_world_lit_bad_material(asset);
 			const auto region = (unlit_add || multiply) ? static_cast<unsigned char>(1)
 				: convert_camera_region(asset->cameraRegion);
 			const auto alpha_it = textures.find(target::MATERIAL_TEXTURE_LAYER_ALPHA);
 			const auto color_it = textures.find(target::MATERIAL_TEXTURE_LAYER_COLOR);
-			const auto alpha = unlit_add || (alpha_it != textures.end()
-				&& (color_it == textures.end() || std::string_view(alpha_it->second->name) != color_it->second->name));
+			const auto alpha = !opaque_world_bad && (unlit_add || (alpha_it != textures.end()
+				&& (color_it == textures.end() || std::string_view(alpha_it->second->name) != color_it->second->name)));
 			const auto alpha_test = has_techset_substring(asset, "_alt_");
 			const auto features = get_techset_features(asset);
 			const auto wind = has_flag_wind(asset, features);
 			const auto two_sided = (features & TECHSET_FEATURE_TWO_SIDED) != 0 || has_techset_substring(asset, "_2s");
 			const auto layers = get_layer_count(textures);
-			const auto sort_class = (unlit_add || multiply) ? 2 : get_sort_class(asset->sortKey);
+			const auto sort_class = opaque_world_bad ? 0 : (unlit_add || multiply) ? 2 : get_sort_class(asset->sortKey);
 			const auto sky = textures.contains(target::MATERIAL_TEXTURE_SKY);
 			const auto atlas = asset->textureAtlasRowCount > 1 || asset->textureAtlasColumnCount > 1;
 			const auto has_fade = has_distance_fade(asset);
@@ -1021,7 +1242,8 @@ namespace zonetool::iw8::converter::iw9::material
 			const auto iw7_sky = is_iw7_sky_material(asset);
 			const auto multiply = is_multiply_material(asset);
 			const auto smodel_effect = is_smodel_unlit_add_effect(asset) && stock.techset == effect_donor_techset;
-			const auto unlit_add = is_unlit_additive_material(asset) && !smodel_effect;
+			const auto world_vertex_add = uses_world_vertex_add_techset(asset, stock.techset);
+			const auto unlit_add = is_unlit_additive_material(asset) && !smodel_effect && !world_vertex_add;
 			const auto unlit_opaque = is_unlit_opaque_material(asset);
 			const auto water = is_water_material(asset) && stock.contents == 0x20u;
 			std::pair<target::GfxImage*, target::GfxImage*> add_images{};
@@ -1803,6 +2025,30 @@ namespace zonetool::iw8::converter::iw9::material
 				: image_reference(builtin_image("$white"), allocator);
 		}
 
+		void apply_world_vertex_add_constants(const Material* asset, target::Material* material)
+		{
+			if (material->constantCount > 1)
+			{
+				const auto* tint = find_constant<vec4_t>(asset, 36);
+				const auto* falloff = find_constant<vec4_t>(asset, 227);
+				for (auto i = 0; i < 4; i++)
+				{
+					material->constantTable[1].literal[i] = (tint ? (*tint)[i] : 1.0f) * (falloff ? (*falloff)[i] : 1.0f);
+				}
+			}
+			if (material->constantCount > 2)
+			{
+				if (const auto* uv_anim = find_constant<vec4_t>(asset, MATERIAL_CONSTANT_UV_ANIM))
+				{
+					std::memcpy(material->constantTable[2].literal, *uv_anim, sizeof(vec4_t));
+				}
+				else
+				{
+					std::memset(material->constantTable[2].literal, 0, sizeof(vec4_t));
+				}
+			}
+		}
+
 		target::Material* convert(const Material* asset, const stock_material& stock, const std::map<int, const GfxImage*>& textures,
 			utils::memory::allocator& allocator)
 		{
@@ -1811,10 +2057,12 @@ namespace zonetool::iw8::converter::iw9::material
 			const auto h1_ocean_foam = h1_ocean && is_h1_ocean_foam_material(asset);
 			const auto world_blend_vc = is_world_lit_blend_vc_material(asset) && stock.techset == world_blend_vc_donor_techset;
 			const auto world_vertex_alpha = uses_world_vertex_alpha_techset(asset, stock.techset);
+			const auto world_vertex_add = uses_world_vertex_add_techset(asset, stock.techset);
+			const auto world_vertex_add_2s = world_vertex_add && is_world_vertex_add_two_sided(asset);
 			const auto result = allocator.allocate<target::Material>();
 			result->name = name(asset->name);
 			result->contents = convert_contents(asset);
-			result->surfaceFlags = (stock.no_cull || smodel_effect) ? (asset->surfaceFlags | 0x10000u) : (asset->surfaceFlags & ~0x10000u);
+			result->surfaceFlags = (stock.no_cull || smodel_effect || world_vertex_add_2s) ? (asset->surfaceFlags | 0x10000u) : (asset->surfaceFlags & ~0x10000u);
 			if (is_shadow_caster_material(asset))
 			{
 				result->surfaceFlags |= shadow_caster_surface_flags;
@@ -1826,8 +2074,7 @@ namespace zonetool::iw8::converter::iw9::material
 			}
 			result->unknown10 = static_cast<target::MaterialUnknown10>(stock.material_type);
 			result->cameraRegion = stock.camera_region;
-			result->sortKey = (world_blend_vc || (stock.material_type & 0xFFFF0000) == 0x400000 || !asset->techniqueSet)
-				? stock.sort_key : asset->sortKey;
+			result->sortKey = converted_sort_key(asset, stock, world_blend_vc);
 			result->unknown16 = asset->flags & 0x10 ? 2 : 0;
 			result->unknown17 = stock.unknown17;
 			result->unknown1A = stock.unknown1A;
@@ -1837,6 +2084,7 @@ namespace zonetool::iw8::converter::iw9::material
 			result->techniqueSet->name.value = smodel_effect ? smodel_effect_techset_hash()
 				: h1_ocean ? h1_ocean_techset_hash(h1_ocean_foam)
 				: world_blend_vc ? world_blend_vc_techset_hash()
+				: world_vertex_add ? world_vertex_add_techset_hash(world_vertex_add_2s)
 				: world_vertex_alpha ? world_vertex_alpha_techset_hash()
 				: stock.techset;
 			result->textureCount = static_cast<unsigned char>(stock.textures.size());
@@ -1845,7 +2093,7 @@ namespace zonetool::iw8::converter::iw9::material
 			{
 				apply_h1_ocean_textures(asset, result, allocator);
 			}
-			else if (world_blend_vc)
+			else if (world_blend_vc || world_vertex_add)
 			{
 				apply_world_blend_vc_textures(asset, result, allocator);
 			}
@@ -1862,6 +2110,10 @@ namespace zonetool::iw8::converter::iw9::material
 			else if (world_blend_vc)
 			{
 				apply_world_blend_vc_constants(asset, result);
+			}
+			else if (world_vertex_add)
+			{
+				apply_world_vertex_add_constants(asset, result);
 			}
 			else
 			{
@@ -2527,6 +2779,68 @@ float4 ps_main(ps_input input) : SV_Target0
 			return two_rt ? base_2rt : base_1rt;
 		}
 
+		const char* const world_vertex_add_ps_hlsl = R"(
+cbuffer SceneConsts : register(b3)
+{
+	float4 scene_data[364];
+};
+
+SamplerState material_samplers[4] : register(s7);
+Texture2D<float4> bindless_textures[] : register(t0, space3);
+ByteAddressBuffer material_data : register(t37, space1);
+
+struct ps_input
+{
+	float4 position : SV_Position;
+	float4 color : COLOR0;
+	float2 texcoords : TEXCOORDS0;
+	float3 lmapcoords : LMAPCOORDS0;
+	float3 normal : NORMAL0;
+	float4 tangent : TANGENT0;
+	nointerpolation uint material_data_offset : MATERIAL_DATA_OFFSET0;
+	nointerpolation uint transient_index : TRANSIENT_INDEX0;
+};
+
+struct ps_output
+{
+	float4 target0 : SV_Target0;
+	float4 target1 : SV_Target1;
+};
+
+ps_output ps_main(ps_input input)
+{
+	const uint base = input.material_data_offset;
+	const float4 tint = asfloat(material_data.Load4(base + 40));
+	const float4 uv_anim = asfloat(material_data.Load4(base + 56));
+	const uint color_tex = material_data.Load(base + 120);
+
+	const float t = scene_data[360].w;
+	float s, c;
+	sincos(t * uv_anim.z, s, c);
+	const float2 offset = input.texcoords - 0.5;
+	const float2 uv = float2(c * offset.x - s * offset.y, c * offset.y + s * offset.x) + 0.5 + uv_anim.xy * t;
+
+	const float4 texel = bindless_textures[NonUniformResourceIndex(color_tex)].Sample(material_samplers[1], uv);
+	const float3 vrgb = input.color.yzw * input.color.yzw;
+	const float3 col = texel.rgb * texel.a * vrgb * input.color.x * tint.rgb * scene_data[15].x;
+	if (max(col.r, max(col.g, col.b)) <= 0.000061)
+	{
+		discard;
+	}
+
+	ps_output output;
+	output.target0 = float4(min(col, 32255.0), 0.0);
+	output.target1 = float4(0.0, 0.0, 0.0, 0.0);
+	return output;
+}
+)";
+
+		const std::vector<std::uint8_t>& compile_world_vertex_add_ps_dxil()
+		{
+			static const auto bytecode = compile_hlsl_ps_dxil(world_vertex_add_ps_hlsl, {});
+			return bytecode;
+		}
+
 		const std::vector<std::uint8_t>& compile_world_blend_vc_ps_dxil()
 		{
 			static const auto bytecode = compile_hlsl_ps_dxil(world_blend_vc_ps_hlsl, {});
@@ -2679,7 +2993,7 @@ float4 ps_main(ps_input input) : SV_Target0
 			return result;
 		}
 
-		std::string add_vertex_alpha_input_ir(const std::string& ir)
+		std::string add_vertex_color_input_ir(const std::string& ir, const bool additive_pure)
 		{
 			auto lines = utils::string::split(ir, '\n');
 			std::unordered_map<std::string, std::size_t> metadata;
@@ -2743,7 +3057,7 @@ float4 ps_main(ps_input input) : SV_Target0
 			const auto color = "!" + std::to_string(next_id + 1);
 			auto& input_list = node(inputs);
 			input_list.insert(input_list.rfind('}'), ", " + color);
-			lines.emplace_back(usage + " = !{i32 3, i32 1}");
+			lines.emplace_back(usage + " = !{i32 3, i32 15}");
 			lines.emplace_back(color + " = !{i32 " + color_id + ", !\"COLOR\", i8 9, i8 0, " + semantic_index + ", i8 2, i32 1, i8 4, i32 1, i8 0, " + usage + "}");
 
 			auto& view_state = named_node("dx.viewIdState");
@@ -2765,7 +3079,14 @@ float4 ps_main(ps_input input) : SV_Target0
 			for (auto word = 0; word < words; word++)
 			{
 				const auto bits = std::min<std::int64_t>(32, output_count - 32 * word);
-				color_row[word] = static_cast<std::int32_t>(bits == 32 ? 0xFFFFFFFFu : (1u << bits) - 1);
+				const auto all_mask = static_cast<std::int32_t>(bits == 32 ? 0xFFFFFFFFu : (1u << bits) - 1);
+				color_row[word] = (additive_pure && word == 0) ? 0xFu : all_mask;
+			}
+			if (words > 0)
+			{
+				color_row[1 * words] = 1;
+				color_row[2 * words] = 2;
+				color_row[3 * words] = 4;
 			}
 
 			values.insert(values.begin() + 2 + 4 * words, color_row.begin(), color_row.end());
@@ -2777,13 +3098,13 @@ float4 ps_main(ps_input input) : SV_Target0
 			}
 			view_state = view_state.substr(0, view_state.find(" = ")) + " = !{[" + std::to_string(values.size()) + " x i32] [" + join_fields(value_fields) + "]}";
 
-			std::unordered_set<std::string> targets;
+			std::unordered_map<std::string, int> targets;
 			for (const auto& element : metadata_refs(node(signatures.at(1))))
 			{
 				const auto fields = metadata_fields(node(element));
-				if (fields.size() > 1 && fields[1] == "!\"SV_Target\"")
+				if (fields.size() > 8 && fields[1] == "!\"SV_Target\"")
 				{
-					targets.emplace(fields[0].substr(4));
+					targets.emplace(fields[0].substr(4), std::stoi(fields[8].substr(4)));
 				}
 			}
 
@@ -2804,23 +3125,52 @@ float4 ps_main(ps_input input) : SV_Target0
 					result += line + "\n";
 					if (line.starts_with("define void @"))
 					{
-						result += "  %zt.vertex_alpha = call float @dx.op.loadInput.f32(i32 4, i32 " + color_id + ", i32 0, i8 0, i32 undef)\n";
+						result += "  %zt.vc.a = call float @dx.op.loadInput.f32(i32 4, i32 " + color_id + ", i32 0, i8 0, i32 undef)\n";
+						result += "  %zt.vc.r = call float @dx.op.loadInput.f32(i32 4, i32 " + color_id + ", i32 0, i8 1, i32 undef)\n";
+						result += "  %zt.vc.g = call float @dx.op.loadInput.f32(i32 4, i32 " + color_id + ", i32 0, i8 2, i32 undef)\n";
+						result += "  %zt.vc.b = call float @dx.op.loadInput.f32(i32 4, i32 " + color_id + ", i32 0, i8 3, i32 undef)\n";
+						result += "  %zt.vc.r2 = fmul fast float %zt.vc.r, %zt.vc.r\n";
+						result += "  %zt.vc.g2 = fmul fast float %zt.vc.g, %zt.vc.g\n";
+						result += "  %zt.vc.b2 = fmul fast float %zt.vc.b, %zt.vc.b\n";
+						result += "  %zt.vc.ar = fmul fast float %zt.vc.a, %zt.vc.r2\n";
+						result += "  %zt.vc.ag = fmul fast float %zt.vc.a, %zt.vc.g2\n";
+						result += "  %zt.vc.ab = fmul fast float %zt.vc.a, %zt.vc.b2\n";
 						entry_found = true;
 					}
 					continue;
 				}
 
 				const auto element_end = line.find(',', pos + store.size());
-				const auto value_begin = line.find(", float ", element_end) + 8;
-				const auto value_end = line.find(')', value_begin);
-				if (!targets.contains(line.substr(pos + store.size(), element_end - pos - store.size())))
+				const auto target_it = targets.find(line.substr(pos + store.size(), element_end - pos - store.size()));
+				if (target_it == targets.end())
 				{
 					result += line + "\n";
 					continue;
 				}
 
-				const auto scaled = "%zt.vertex_alpha." + std::to_string(stores++);
-				result += line.substr(0, pos) + scaled + " = fmul fast float " + line.substr(value_begin, value_end - value_begin) + ", %zt.vertex_alpha\n";
+				const auto col_begin = line.find(", i8 ", element_end) + 5;
+				const auto col_end = line.find(',', col_begin);
+				const auto col = std::stoi(line.substr(col_begin, col_end - col_begin));
+				const auto value_begin = line.find(", float ", col_end) + 8;
+				const auto value_end = line.find(')', value_begin);
+
+				if (additive_pure && target_it->second == 1)
+				{
+					stores++;
+					result += line.substr(0, value_begin) + "0.000000e+00" + line.substr(value_end) + "\n";
+					continue;
+				}
+
+				const char* factor = "%zt.vc.a";
+				if (target_it->second == 0)
+				{
+					if (col == 0) factor = "%zt.vc.ar";
+					else if (col == 1) factor = "%zt.vc.ag";
+					else if (col == 2) factor = "%zt.vc.ab";
+				}
+
+				const auto scaled = "%zt.vc." + std::to_string(stores++);
+				result += line.substr(0, pos) + scaled + " = fmul fast float " + line.substr(value_begin, value_end - value_begin) + ", " + factor + "\n";
 				result += line.substr(0, value_begin) + scaled + line.substr(value_end) + "\n";
 			}
 
@@ -2829,6 +3179,50 @@ float4 ps_main(ps_input input) : SV_Target0
 				throw std::runtime_error("DXIL pixel shader has no entry point or no render target output");
 			}
 
+			return result;
+		}
+
+		std::string remap_vs_camera_const_ir(const std::string& ir, const unsigned int target_reg)
+		{
+			auto lines = utils::string::split(ir, '\n');
+			const std::string from_reg = ", i32 5)";
+			const std::string to_reg = ", i32 " + std::to_string(target_reg) + ")";
+			auto replaced = 0;
+			for (auto& line : lines)
+			{
+				if (line.find("@dx.op.cbufferLoadLegacy.f32") != std::string::npos)
+				{
+					const auto pos = line.find(from_reg);
+					if (pos != std::string::npos)
+					{
+						line.replace(pos, from_reg.size(), to_reg);
+						replaced++;
+					}
+				}
+				else if (target_reg == 4 && line.starts_with("%hostlayout.stable = type { [4 x <4 x float>], <4 x float>, <4 x float>, <4 x float>, <4 x float>, <4 x float> }"))
+				{
+					line = "%hostlayout.stable = type { [4 x <4 x float>], <4 x float>, <4 x float>, <4 x float>, <4 x float> }";
+				}
+				else if (target_reg == 4 && line.find("%hostlayout.stable* undef") != std::string::npos)
+				{
+					const auto pos = line.find(", i32 144, null}");
+					if (pos != std::string::npos)
+					{
+						line.replace(pos, 16, ", i32 128, null}");
+					}
+				}
+			}
+
+			if (!replaced)
+			{
+				throw std::runtime_error("DXIL vertex shader has no cb2[5] camera offset load to remap");
+			}
+
+			std::string result;
+			for (const auto& line : lines)
+			{
+				result += line + "\n";
+			}
 			return result;
 		}
 
@@ -2843,13 +3237,14 @@ float4 ps_main(ps_input input) : SV_Target0
 			return {static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()};
 		}
 
-		std::vector<std::uint8_t> add_vertex_alpha_input(const target::MaterialPixelShader* shader)
+		std::vector<std::uint8_t> patch_dxil_shader(const void* program_data, const unsigned int program_size, const std::string& label,
+			const std::function<std::string(const std::string&)>& patch_ir)
 		{
 			const auto compiler_module = load_dxcompiler();
 			const auto validator_module = GetModuleHandleW(L"dxil.dll");
 			if (!compiler_module || !validator_module)
 			{
-				throw std::runtime_error("cannot load dxcompiler.dll and dxil.dll for the IW9 vertex alpha shader");
+				throw std::runtime_error("cannot load dxcompiler.dll and dxil.dll for IW9 shader patching");
 			}
 
 			const auto create_instance = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(compiler_module, "DxcCreateInstance"));
@@ -2866,26 +3261,26 @@ float4 ps_main(ps_input input) : SV_Target0
 				|| FAILED(create_instance(CLSID_DxcAssembler, IID_PPV_ARGS(&assembler)))
 				|| FAILED(create_validator(CLSID_DxcValidator, IID_PPV_ARGS(&validator))))
 			{
-				throw std::runtime_error("cannot create the DXC instances for the IW9 vertex alpha shader");
+				throw std::runtime_error("cannot create the DXC instances for IW9 shader patching");
 			}
 
-			const DxcBuffer program{shader->prog.loadDef.program, shader->prog.loadDef.programSize, 0};
+			const DxcBuffer program{program_data, program_size, 0};
 			Microsoft::WRL::ComPtr<IDxcResult> disassembly;
 			Microsoft::WRL::ComPtr<IDxcBlobUtf8> text;
 			if (FAILED(compiler->Disassemble(&program, IID_PPV_ARGS(&disassembly)))
 				|| FAILED(disassembly->GetOutput(DXC_OUT_DISASSEMBLY, IID_PPV_ARGS(&text), nullptr)) || !text)
 			{
-				throw std::runtime_error("cannot disassemble IW9 pixel shader \"" + std::string(target::xhash_name(shader->name)) + "\"");
+				throw std::runtime_error("cannot disassemble IW9 shader \"" + label + "\"");
 			}
 
-			const auto patched = add_vertex_alpha_input_ir(std::string(text->GetStringPointer(), text->GetStringLength()));
+			const auto patched = patch_ir(std::string(text->GetStringPointer(), text->GetStringLength()));
 			Microsoft::WRL::ComPtr<IDxcBlobEncoding> source;
 			Microsoft::WRL::ComPtr<IDxcBlob> bitcode;
 			Microsoft::WRL::ComPtr<IDxcBlobEncoding> optimizer_text;
 			if (FAILED(dxc_utils->CreateBlob(patched.data(), static_cast<UINT32>(patched.size()), DXC_CP_UTF8, &source))
 				|| FAILED(optimizer->RunOptimizer(source.Get(), nullptr, 0, &bitcode, &optimizer_text)) || !bitcode)
 			{
-				throw std::runtime_error("cannot parse the vertex alpha DXIL of \"" + std::string(target::xhash_name(shader->name)) + "\"");
+				throw std::runtime_error("cannot parse the patched DXIL of \"" + label + "\"");
 			}
 
 			Microsoft::WRL::ComPtr<IDxcOperationResult> assembled;
@@ -2894,14 +3289,14 @@ float4 ps_main(ps_input input) : SV_Target0
 			if (FAILED(assembler->AssembleToContainer(bitcode.Get(), &assembled)) || FAILED(assembled->GetStatus(&status)) || FAILED(status)
 				|| FAILED(assembled->GetResult(&container)) || !container)
 			{
-				throw std::runtime_error("cannot assemble the vertex alpha DXIL of \"" + std::string(target::xhash_name(shader->name)) + "\": "
+				throw std::runtime_error("cannot assemble the patched DXIL of \"" + label + "\": "
 					+ (assembled ? dxc_errors(assembled.Get()) : ""));
 			}
 
 			Microsoft::WRL::ComPtr<IDxcOperationResult> validation;
 			if (FAILED(validator->Validate(container.Get(), DxcValidatorFlags_InPlaceEdit, &validation)) || FAILED(validation->GetStatus(&status)) || FAILED(status))
 			{
-				throw std::runtime_error("the vertex alpha DXIL of \"" + std::string(target::xhash_name(shader->name)) + "\" is not valid: "
+				throw std::runtime_error("the patched DXIL of \"" + label + "\" is not valid: "
 					+ (validation ? dxc_errors(validation.Get()) : ""));
 			}
 
@@ -2909,10 +3304,50 @@ float4 ps_main(ps_input input) : SV_Target0
 			std::vector<std::uint8_t> result(bytes, bytes + container->GetBufferSize());
 			if (result.size() < 20 || std::all_of(result.begin() + 4, result.begin() + 20, [](const std::uint8_t b) { return b == 0; }))
 			{
-				throw std::runtime_error("the vertex alpha DXIL of \"" + std::string(target::xhash_name(shader->name)) + "\" is unsigned");
+				throw std::runtime_error("the patched DXIL of \"" + label + "\" is unsigned");
 			}
 
 			return result;
+		}
+
+		std::vector<std::uint8_t> add_vertex_color_input(const target::MaterialPixelShader* shader, const bool additive_pure)
+		{
+			return patch_dxil_shader(shader->prog.loadDef.program, shader->prog.loadDef.programSize,
+				target::xhash_name(shader->name), [additive_pure](const std::string& ir)
+				{
+					return add_vertex_color_input_ir(ir, additive_pure);
+				});
+		}
+
+		std::vector<std::uint8_t> remap_vs_camera_const(const target::MaterialVertexShader* shader, const unsigned int target_reg)
+		{
+			return patch_dxil_shader(shader->prog.loadDef.program, shader->prog.loadDef.programSize,
+				target::xhash_name(shader->name), [target_reg](const std::string& ir)
+				{
+					return remap_vs_camera_const_ir(ir, target_reg);
+				});
+		}
+
+		std::optional<unsigned int> find_camera_const_dest(const target::MaterialTechniqueSet* techset)
+		{
+			const auto count = target::get_technique_count(techset);
+			for (std::size_t i = 0; techset->maskedTechniques && i < count; i++)
+			{
+				const auto* tech = techset->maskedTechniques[i];
+				if (!tech || !tech->args)
+				{
+					continue;
+				}
+				for (auto a = 0; a < tech->argCount; a++)
+				{
+					const auto& arg = tech->args[a];
+					if (arg.type == target::MTL_ARG_CODE_PERSISTENT_TEXTURE && arg.index == 0)
+					{
+						return arg.dest;
+					}
+				}
+			}
+			return std::nullopt;
 		}
 
 		template <typename T>
@@ -2930,7 +3365,8 @@ float4 ps_main(ps_input input) : SV_Target0
 		}
 
 		void dump_color_techset(const target::loaded_zone& zone, std::unordered_set<std::string>& shaders, const std::uint64_t donor_techset,
-			const std::uint64_t color_vs_hash, const std::string& name, const std::function<std::vector<std::uint8_t>(const target::MaterialPixelShader*)>& make_ps)
+			const std::uint64_t color_vs_hash, const std::string& name, const std::function<std::vector<std::uint8_t>(const target::MaterialPixelShader*)>& make_ps,
+			const bool two_sided = false)
 		{
 			const auto* donor_ts = find_stock_asset<target::MaterialTechniqueSet>(zone, target::ASSET_TYPE_TECHNIQUE_SET, donor_techset);
 			const auto* color_vs = find_stock_asset<target::MaterialVertexShader>(zone, target::ASSET_TYPE_VERTEXSHADER, color_vs_hash);
@@ -2941,9 +3377,32 @@ float4 ps_main(ps_input input) : SV_Target0
 				return;
 			}
 
-			shaders.emplace(target::get_asset_name(target::ASSET_TYPE_VERTEXSHADER, color_vs));
-
 			utils::memory::allocator allocator;
+			auto* bound_vs = const_cast<target::MaterialVertexShader*>(color_vs);
+			if (const auto cam_dest = find_camera_const_dest(donor_ts); cam_dest && *cam_dest != 5)
+			{
+				const auto vs_dxil = remap_vs_camera_const(color_vs, *cam_dest);
+				const auto vs_hash = fnv1a_32(vs_dxil.data(), vs_dxil.size());
+				auto* vs_program = allocator.allocate_array<char>(vs_dxil.size());
+				std::memcpy(vs_program, vs_dxil.data(), vs_dxil.size());
+
+				auto* custom_vs = allocator.allocate<target::MaterialVertexShader>();
+				std::memcpy(custom_vs, color_vs, sizeof(target::MaterialVertexShader));
+				custom_vs->name.value = hash_value(target::xhash(name + "_vs"));
+				custom_vs->debugName = const_cast<char*>("");
+				custom_vs->prog.shader = nullptr;
+				custom_vs->prog.loadDef.program = vs_program;
+				custom_vs->prog.loadDef.programSize = static_cast<unsigned int>(vs_dxil.size());
+				std::memcpy(reinterpret_cast<unsigned char*>(&custom_vs->prog.loadDef) + 12, &vs_hash, sizeof(vs_hash));
+				target::vertex_shader::dump(custom_vs);
+				add_csv_row(target::type_to_string(target::ASSET_TYPE_VERTEXSHADER), target::xhash_name(custom_vs->name));
+				bound_vs = custom_vs;
+			}
+			else
+			{
+				shaders.emplace(target::get_asset_name(target::ASSET_TYPE_VERTEXSHADER, color_vs));
+			}
+
 			const auto count = target::get_technique_count(donor_ts);
 			auto* custom_ts = allocator.allocate<target::MaterialTechniqueSet>();
 			*custom_ts = *donor_ts;
@@ -2976,8 +3435,12 @@ float4 ps_main(ps_input input) : SV_Target0
 				auto* dst_tech = allocator.allocate<target::MaterialTechnique>();
 				*dst_tech = *src_tech;
 				dst_tech->name.value = hash_value(target::xhash(name + "_t" + std::to_string(i)));
-				dst_tech->vertexShader = const_cast<target::MaterialVertexShader*>(color_vs);
+				dst_tech->vertexShader = bound_vs;
 				dst_tech->pixelShader = custom_ps;
+				if (two_sided)
+				{
+					dst_tech->unknown88 &= ~1u;
+				}
 
 				const auto pso_count = static_cast<std::size_t>(dst_tech->pipelineStateInputLayoutCount) * dst_tech->renderTargetFormatCount;
 				if (pso_count)
@@ -3024,8 +3487,20 @@ float4 ps_main(ps_input input) : SV_Target0
 			if (needs_world_vertex_alpha_techset)
 			{
 				dump_color_techset(zone, shaders, world_vertex_alpha_donor_techset, world_decal_color_vs_hash, "iw8_iw9_world_vertex_alpha",
-					add_vertex_alpha_input);
+					[](const target::MaterialPixelShader* ps) { return add_vertex_color_input(ps, false); });
 				needs_world_vertex_alpha_techset = false;
+			}
+			if (needs_world_vertex_add_techset)
+			{
+				dump_color_techset(zone, shaders, world_vertex_alpha_donor_techset, world_decal_color_vs_hash, "iw8_iw9_world_vertex_add",
+					[](const target::MaterialPixelShader*) { return compile_world_vertex_add_ps_dxil(); }, false);
+				needs_world_vertex_add_techset = false;
+			}
+			if (needs_world_vertex_add_2s_techset)
+			{
+				dump_color_techset(zone, shaders, world_vertex_alpha_donor_techset, world_decal_color_vs_hash, "iw8_iw9_world_vertex_add_2s",
+					[](const target::MaterialPixelShader*) { return compile_world_vertex_add_ps_dxil(); }, true);
+				needs_world_vertex_add_2s_techset = false;
 			}
 
 			for (const auto& asset : zone.assets)
@@ -3132,6 +3607,26 @@ float4 ps_main(ps_input input) : SV_Target0
 		return stock ? stock->world_surface_unknown1C : 63;
 	}
 
+	bool world_surface_opaque_depth_merge(const Material* asset)
+	{
+		if (!asset)
+		{
+			return false;
+		}
+
+		asset = loaded_material(asset);
+		const auto* stock = find_stock_template(asset);
+		if (!stock || !stock->opaque_depth_merge)
+		{
+			return false;
+		}
+
+		const auto world_blend_vc = is_world_lit_blend_vc_material(asset) && stock->techset == world_blend_vc_donor_techset;
+		const auto world_vertex_alpha = uses_world_vertex_alpha_techset(asset, stock->techset)
+			|| uses_world_vertex_add_techset(asset, stock->techset);
+		return !world_blend_vc && !world_vertex_alpha && converted_sort_key(asset, *stock, world_blend_vc) == 2;
+	}
+
 	target::Material* convert(const Material* asset, utils::memory::allocator& allocator)
 	{
 		if (asset->decalVolumeMaterial)
@@ -3192,6 +3687,17 @@ float4 ps_main(ps_input input) : SV_Target0
 		else if (is_world_lit_blend_vc_material(asset) && stock->techset == world_blend_vc_donor_techset)
 		{
 			needs_world_blend_vc_techset = true;
+		}
+		else if (uses_world_vertex_add_techset(asset, stock->techset))
+		{
+			if (is_world_vertex_add_two_sided(asset))
+			{
+				needs_world_vertex_add_2s_techset = true;
+			}
+			else
+			{
+				needs_world_vertex_add_techset = true;
+			}
 		}
 		else if (uses_world_vertex_alpha_techset(asset, stock->techset))
 		{
@@ -3313,7 +3819,8 @@ float4 ps_main(ps_input input) : SV_Target0
 	void dump_donor_techsets()
 	{
 		if (donor_techsets.empty() && !needs_smodel_effect_techset && !needs_h1_ocean_techset
-			&& !needs_h1_ocean_foam_techset && !needs_world_blend_vc_techset && !needs_world_vertex_alpha_techset)
+			&& !needs_h1_ocean_foam_techset && !needs_world_blend_vc_techset && !needs_world_vertex_alpha_techset
+			&& !needs_world_vertex_add_techset && !needs_world_vertex_add_2s_techset)
 		{
 			return;
 		}
@@ -3321,11 +3828,37 @@ float4 ps_main(ps_input input) : SV_Target0
 		auto previous_files = game_files::exchange(target::definition().open_files(iw9_folder()));
 		const auto _ = gsl::finally([&previous_files] { game_files::set(std::move(previous_files)); });
 
-		const auto database = db_create();
-		db_scope scope(*database);
-		if (const auto zone = load_iw9_zone(stock_techset_zone))
 		{
-			dump_zone_donor_techsets(*zone);
+			const auto database = db_create();
+			db_scope scope(*database);
+			if (const auto zone = load_iw9_zone(stock_techset_zone))
+			{
+				dump_zone_donor_techsets(*zone);
+			}
+		}
+
+		if (!donor_techsets.empty())
+		{
+			std::vector<const char*> extra_zones;
+			for (const auto techset : donor_techsets)
+			{
+				const auto it = donor_techset_zones.find(techset);
+				if (it != donor_techset_zones.end() && std::strcmp(it->second, stock_techset_zone) != 0
+					&& std::ranges::find(extra_zones, it->second) == extra_zones.end())
+				{
+					extra_zones.push_back(it->second);
+				}
+			}
+
+			for (const auto* extra_zone_name : extra_zones)
+			{
+				const auto database = db_create();
+				db_scope scope(*database);
+				if (const auto zone = load_iw9_zone(extra_zone_name))
+				{
+					dump_zone_donor_techsets(*zone);
+				}
+			}
 		}
 
 		for (const auto techset : donor_techsets)
