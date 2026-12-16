@@ -60,11 +60,11 @@
 	x(ASSET_TYPE_EQUIPMENT_SND_TABLE, equip_snd_table, EquipmentSoundTable) \
 	x(ASSET_TYPE_VECTORFIELD, vector_field, VectorField) \
 	x(ASSET_TYPE_DOPPLER_PRESET, doppler_preset, DopplerPreset) \
-	x(ASSET_TYPE_PARTICLE_SIM_ANIMATION, fx_particle_sim_animation, FxParticleSimAnimation)
+	x(ASSET_TYPE_PARTICLE_SIM_ANIMATION, fx_particle_sim_animation, FxParticleSimAnimation) \
+	x(ASSET_TYPE_ADDON_MAP_ENTS, addon_map_ents, AddonMapEnts)
 
 #define IW6_READ_ONLY_ASSETS(x) \
-	x(ASSET_TYPE_VEHICLE_TRACK, vehicle_track, VehicleTrack) \
-	x(ASSET_TYPE_ADDON_MAP_ENTS, addon_map_ents, AddonMapEnts)
+	x(ASSET_TYPE_VEHICLE_TRACK, vehicle_track, VehicleTrack)
 
 #include <assets/shared.hpp>
 

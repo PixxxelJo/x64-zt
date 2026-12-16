@@ -25,6 +25,7 @@ namespace zonetool::h2
 		std::string name() override;
 		std::int32_t type() override;
 		static void read_mesh(zone_reader& reader, dmMeshData* mesh);
+		static void write_mesh_data(zone_buffer* buf, dmMeshData* data, dmMeshData* dest);
 		static void read(zone_reader& reader, PhysWorld* asset);
 		void write(zone_base* zone, zone_buffer* buffer) override;
 

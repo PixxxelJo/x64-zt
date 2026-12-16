@@ -21,6 +21,7 @@ namespace zonetool::h1
 		std::string name() override;
 		std::int32_t type() override;
 		static void read_polytope(zone_reader& reader, dmPolytopeData* polytope);
+		static void write_polytope(zone_buffer* buf, dmPolytopeData* data, dmPolytopeData* dest);
 		static void read(zone_reader& reader, PhysCollmap* asset);
 		void write(zone_base* zone, zone_buffer* buffer) override;
 

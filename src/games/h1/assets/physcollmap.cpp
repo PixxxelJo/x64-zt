@@ -84,6 +84,51 @@ namespace zonetool::h1
 		reader.read_array(polytope->m_vertexMaterials, 1, polytope->m_vertexCount);
 	}
 
+	void phys_collmap::write_polytope(zone_buffer* buf, dmPolytopeData* data, dmPolytopeData* dest)
+	{
+		if (data->m_aVertices)
+		{
+			buf->align(15);
+			buf->write(data->m_aVertices, data->m_vertexCount);
+			buf->clear_pointer(&dest->m_aVertices);
+		}
+
+		if (data->m_aPlanes)
+		{
+			buf->align(15);
+			buf->write(data->m_aPlanes, data->m_faceCount);
+			buf->clear_pointer(&dest->m_aPlanes);
+		}
+
+		if (data->m_aSubEdges)
+		{
+			buf->align(3);
+			buf->write(data->m_aSubEdges, data->m_subEdgeCount);
+			buf->clear_pointer(&dest->m_aSubEdges);
+		}
+
+		if (data->m_aFaceSubEdges)
+		{
+			buf->align(0);
+			buf->write(data->m_aFaceSubEdges, data->m_faceCount);
+			buf->clear_pointer(&dest->m_aFaceSubEdges);
+		}
+
+		if (data->m_surfaceTypes)
+		{
+			buf->align(1);
+			buf->write(data->m_surfaceTypes, data->m_faceCount);
+			buf->clear_pointer(&dest->m_surfaceTypes);
+		}
+
+		if (data->m_vertexMaterials)
+		{
+			buf->align(1);
+			buf->write(data->m_vertexMaterials, data->m_vertexCount);
+			buf->clear_pointer(&dest->m_vertexMaterials);
+		}
+	}
+
 	void phys_collmap::read(zone_reader& reader, PhysCollmap* asset)
 	{
 		reader.push_stream(XFILE_BLOCK_VIRTUAL);
@@ -124,49 +169,7 @@ void phys_collmap::write(zone_base* zone, zone_buffer* buf)
 					buf->align(3);
 					auto* data_poly_data = data_geoms[i].data;
 					auto* dest_poly_data = buf->write(data_poly_data);
-
-					if (data_poly_data->m_aVertices)
-					{
-						buf->align(15);
-						buf->write(data_poly_data->m_aVertices, data_poly_data->m_vertexCount);
-						buf->clear_pointer(&dest_poly_data->m_aVertices);
-					}
-
-					if (data_poly_data->m_aPlanes)
-					{
-						buf->align(15);
-						buf->write(data_poly_data->m_aPlanes, data_poly_data->m_faceCount);
-						buf->clear_pointer(&dest_poly_data->m_aPlanes);
-					}
-
-					if (data_poly_data->m_aSubEdges)
-					{
-						buf->align(3);
-						buf->write(data_poly_data->m_aSubEdges, data_poly_data->m_subEdgeCount);
-						buf->clear_pointer(&dest_poly_data->m_aSubEdges);
-					}
-
-					if (data_poly_data->m_aFaceSubEdges)
-					{
-						buf->align(0);
-						buf->write(data_poly_data->m_aFaceSubEdges, data_poly_data->m_faceCount);
-						buf->clear_pointer(&dest_poly_data->m_aFaceSubEdges);
-					}
-
-					if (data_poly_data->m_surfaceTypes)
-					{
-						buf->align(1);
-						buf->write(data_poly_data->m_surfaceTypes, data_poly_data->m_faceCount);
-						buf->clear_pointer(&dest_poly_data->m_surfaceTypes);
-					}
-
-					if (data_poly_data->m_vertexMaterials)
-					{
-						buf->align(1);
-						buf->write(data_poly_data->m_vertexMaterials, data_poly_data->m_vertexCount);
-						buf->clear_pointer(&dest_poly_data->m_vertexMaterials);
-					}
-
+					write_polytope(buf, data_poly_data, dest_poly_data);
 					buf->clear_pointer(&dest_geoms[i].data);
 				}
 			}

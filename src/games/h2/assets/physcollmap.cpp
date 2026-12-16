@@ -84,6 +84,51 @@ namespace zonetool::h2
 		reader.read_array(polytope->uint16_array1, 1, polytope->count0);
 	}
 
+	void phys_collmap::write_polytope(zone_buffer* buf, dmPolytopeData* data, dmPolytopeData* dest)
+	{
+		if (data->vec4_array0)
+		{
+			buf->align(15);
+			buf->write(data->vec4_array0, data->count0);
+			buf->clear_pointer(&dest->vec4_array0);
+		}
+
+		if (data->vec4_array1)
+		{
+			buf->align(15);
+			buf->write(data->vec4_array1, data->count1);
+			buf->clear_pointer(&dest->vec4_array1);
+		}
+
+		if (data->edges)
+		{
+			buf->align(3);
+			buf->write(data->edges, data->count2);
+			buf->clear_pointer(&dest->edges);
+		}
+
+		if (data->uint8_array0)
+		{
+			buf->align(0);
+			buf->write(data->uint8_array0, data->count1);
+			buf->clear_pointer(&dest->uint8_array0);
+		}
+
+		if (data->uint16_array0)
+		{
+			buf->align(1);
+			buf->write(data->uint16_array0, data->count1);
+			buf->clear_pointer(&dest->uint16_array0);
+		}
+
+		if (data->uint16_array1)
+		{
+			buf->align(1);
+			buf->write(data->uint16_array1, data->count0);
+			buf->clear_pointer(&dest->uint16_array1);
+		}
+	}
+
 	void phys_collmap::read(zone_reader& reader, PhysCollmap* asset)
 	{
 		reader.push_stream(XFILE_BLOCK_VIRTUAL);

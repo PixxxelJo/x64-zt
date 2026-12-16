@@ -68,11 +68,11 @@
 	x(ASSET_TYPE_LASER, laser_def, LaserDef) \
 	x(ASSET_TYPE_SKELETON_SCRIPT, skeleton_script, SkeletonScript) \
 	x(ASSET_TYPE_CLUT, clut, Clut) \
-	x(ASSET_TYPE_TTF, ttf_def, TTFDef)
+	x(ASSET_TYPE_TTF, ttf_def, TTFDef) \
+	x(ASSET_TYPE_ADDON_MAP_ENTS, addon_map_ents, AddonMapEnts)
 
 #define H1_READ_ONLY_ASSETS(x) \
-	x(ASSET_TYPE_VEHICLE_TRACK, vehicle_track, VehicleTrack) \
-	x(ASSET_TYPE_ADDON_MAP_ENTS, addon_map_ents, AddonMapEnts)
+	x(ASSET_TYPE_VEHICLE_TRACK, vehicle_track, VehicleTrack)
 
 #include <assets/shared.hpp>
 

@@ -122,6 +122,30 @@ namespace zonetool::h2
 		reader.read_array(mesh->meshTriangles, 3, mesh->count2);
 	}
 
+	void phys_world::write_mesh_data(zone_buffer* buf, dmMeshData* data, dmMeshData* dest)
+	{
+		if (data->meshNodes)
+		{
+			buf->align(15);
+			buf->write(data->meshNodes, data->count0);
+			buf->clear_pointer(&dest->meshNodes);
+		}
+
+		if (data->vec4_array0)
+		{
+			buf->align(15);
+			buf->write(data->vec4_array0, data->count1);
+			buf->clear_pointer(&dest->vec4_array0);
+		}
+
+		if (data->meshTriangles)
+		{
+			buf->align(3);
+			buf->write(data->meshTriangles, data->count2);
+			buf->clear_pointer(&dest->meshTriangles);
+		}
+	}
+
 	void phys_world::read(zone_reader& reader, PhysWorld* asset)
 	{
 		reader.push_stream(XFILE_BLOCK_VIRTUAL);

@@ -673,6 +673,30 @@ namespace zonetool::h1
 		reader.read_array(mesh->m_aTriangles, 3, mesh->m_triangleCount);
 	}
 
+	void phys_world::write_mesh_data(zone_buffer* buf, dmMeshData* data, dmMeshData* dest)
+	{
+		if (data->m_pRoot)
+		{
+			buf->align(15);
+			buf->write(data->m_pRoot, data->m_nodeCount);
+			buf->clear_pointer(&dest->m_pRoot);
+		}
+
+		if (data->m_aVertices)
+		{
+			buf->align(15);
+			buf->write(data->m_aVertices, data->m_vertexCount);
+			buf->clear_pointer(&dest->m_aVertices);
+		}
+
+		if (data->m_aTriangles)
+		{
+			buf->align(3);
+			buf->write(data->m_aTriangles, data->m_triangleCount);
+			buf->clear_pointer(&dest->m_aTriangles);
+		}
+	}
+
 	void phys_world::read(zone_reader& reader, PhysWorld* asset)
 	{
 		reader.push_stream(XFILE_BLOCK_VIRTUAL);
@@ -730,50 +754,7 @@ namespace zonetool::h1
 			auto* dest_poly_datas = buf->write(data->polytopeDatas, data->polytopeCount);
 			for (unsigned int i = 0; i < data->polytopeCount; i++)
 			{
-				auto* data_poly_data = &data->polytopeDatas[i];
-				auto* dest_poly_data = &dest_poly_datas[i];
-
-				if (data_poly_data->m_aVertices)
-				{
-					buf->align(15);
-					buf->write(data_poly_data->m_aVertices, data_poly_data->m_vertexCount);
-					buf->clear_pointer(&dest_poly_data->m_aVertices);
-				}
-
-				if (data_poly_data->m_aPlanes)
-				{
-					buf->align(15);
-					buf->write(data_poly_data->m_aPlanes, data_poly_data->m_faceCount);
-					buf->clear_pointer(&dest_poly_data->m_aPlanes);
-				}
-
-				if (data_poly_data->m_aSubEdges)
-				{
-					buf->align(3);
-					buf->write(data_poly_data->m_aSubEdges, data_poly_data->m_subEdgeCount);
-					buf->clear_pointer(&dest_poly_data->m_aSubEdges);
-				}
-
-				if (data_poly_data->m_aFaceSubEdges)
-				{
-					buf->align(0);
-					buf->write(data_poly_data->m_aFaceSubEdges, data_poly_data->m_faceCount);
-					buf->clear_pointer(&dest_poly_data->m_aFaceSubEdges);
-				}
-
-				if (data_poly_data->m_surfaceTypes)
-				{
-					buf->align(1);
-					buf->write(data_poly_data->m_surfaceTypes, data_poly_data->m_faceCount);
-					buf->clear_pointer(&dest_poly_data->m_surfaceTypes);
-				}
-
-				if (data_poly_data->m_vertexMaterials)
-				{
-					buf->align(1);
-					buf->write(data_poly_data->m_vertexMaterials, data_poly_data->m_vertexCount);
-					buf->clear_pointer(&dest_poly_data->m_vertexMaterials);
-				}
+				phys_collmap::write_polytope(buf, &data->polytopeDatas[i], &dest_poly_datas[i]);
 			}
 			buf->clear_pointer(&dest->polytopeDatas);
 		}
@@ -784,29 +765,7 @@ namespace zonetool::h1
 			auto* dest_mesh_datas = buf->write(data->meshDatas, data->meshDataCount);
 			for (unsigned int i = 0; i < data->meshDataCount; i++)
 			{
-				auto* data_mesh_data = &data->meshDatas[i];
-				auto* dest_mesh_data = &dest_mesh_datas[i];
-
-				if (data_mesh_data->m_pRoot)
-				{
-					buf->align(15);
-					buf->write(data_mesh_data->m_pRoot, data_mesh_data->m_nodeCount);
-					buf->clear_pointer(&dest_mesh_data->m_pRoot);
-				}
-
-				if (data_mesh_data->m_aVertices)
-				{
-					buf->align(15);
-					buf->write(data_mesh_data->m_aVertices, data_mesh_data->m_vertexCount);
-					buf->clear_pointer(&dest_mesh_data->m_aVertices);
-				}
-
-				if (data_mesh_data->m_aTriangles)
-				{
-					buf->align(3);
-					buf->write(data_mesh_data->m_aTriangles, data_mesh_data->m_triangleCount);
-					buf->clear_pointer(&dest_mesh_data->m_aTriangles);
-				}
+				write_mesh_data(buf, &data->meshDatas[i], &dest_mesh_datas[i]);
 			}
 			buf->clear_pointer(&dest->meshDatas);
 		}

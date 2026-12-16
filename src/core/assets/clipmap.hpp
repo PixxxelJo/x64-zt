@@ -57,7 +57,8 @@ namespace zonetool
 			return nullptr;
 		}
 
-		void parse_info(ClipInfo* info, assetmanager::reader& read, zone_memory* mem)
+	public:
+		static void parse_info(ClipInfo* info, assetmanager::reader& read, zone_memory* mem)
 		{
 			read.read_array(&info->planes);
 			read.read_array(&info->materials);
@@ -120,7 +121,7 @@ namespace zonetool
 			}
 		}
 
-		void write_info(zone_base* zone, zone_buffer* buf, ClipInfo* data, ClipInfo* dest)
+		static void write_info(zone_base* zone, zone_buffer* buf, ClipInfo* data, ClipInfo* dest)
 		{
 			if (data->planes)
 			{
@@ -333,7 +334,6 @@ namespace zonetool
 			}
 		}
 
-	public:
 		static void read_info(zone_reader& reader, ClipInfo* info)
 		{
 			reader.read_array(info->planes, 3, info->planeCount);

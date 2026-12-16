@@ -13,11 +13,11 @@ namespace zonetool::iw6
 		void add_script_string(scr_string_t* ptr, const char* str);
 		const char* get_script_string(scr_string_t* ptr);
 
-		void parse_info(ClipInfo* info, assetmanager::reader& read, zone_memory* mem);
-		void write_info(zone_base* zone, zone_buffer* buf, ClipInfo* data, ClipInfo* dest);
+	public:
+		static void parse_info(ClipInfo* info, assetmanager::reader& read, zone_memory* mem);
+		static void write_info(zone_base* zone, zone_buffer* buf, ClipInfo* data, ClipInfo* dest);
 		static void dump_info(ClipInfo* info, assetmanager::dumper& write);
 
-	public:
 		clipMap_t* parse(const std::string& name, zone_memory* mem);
 
 		void init(const std::string& name, zone_memory* mem) override;

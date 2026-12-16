@@ -84,6 +84,51 @@ namespace zonetool::s1
 		reader.read_array(polytope->m_vertexMaterials, 1, polytope->m_vertexCount);
 	}
 
+	void phys_collmap::write_polytope(zone_buffer* buf, dmPolytopeData* data, dmPolytopeData* dest)
+	{
+		if (data->m_aVertices)
+		{
+			buf->align(15);
+			buf->write(data->m_aVertices, data->m_vertexCount);
+			buf->clear_pointer(&dest->m_aVertices);
+		}
+
+		if (data->m_aPlanes)
+		{
+			buf->align(15);
+			buf->write(data->m_aPlanes, data->m_faceCount);
+			buf->clear_pointer(&dest->m_aPlanes);
+		}
+
+		if (data->m_aSubEdges)
+		{
+			buf->align(3);
+			buf->write(data->m_aSubEdges, data->m_subEdgeCount);
+			buf->clear_pointer(&dest->m_aSubEdges);
+		}
+
+		if (data->m_aFaceSubEdges)
+		{
+			buf->align(0);
+			buf->write(data->m_aFaceSubEdges, data->m_faceCount);
+			buf->clear_pointer(&dest->m_aFaceSubEdges);
+		}
+
+		if (data->m_surfaceTypes)
+		{
+			buf->align(1);
+			buf->write(data->m_surfaceTypes, data->m_faceCount);
+			buf->clear_pointer(&dest->m_surfaceTypes);
+		}
+
+		if (data->m_vertexMaterials)
+		{
+			buf->align(1);
+			buf->write(data->m_vertexMaterials, data->m_vertexCount);
+			buf->clear_pointer(&dest->m_vertexMaterials);
+		}
+	}
+
 	void phys_collmap::read(zone_reader& reader, PhysCollmap* asset)
 	{
 		reader.push_stream(XFILE_BLOCK_VIRTUAL);
