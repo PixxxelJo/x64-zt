@@ -171,7 +171,10 @@ namespace zonetool::convert::h1_iw7
 					}
 
 					const auto key = utils::string::to_lower(line.substr(0, comma));
-					const auto val = line.substr(comma + 1);
+					const auto next_comma = line.find(',', comma + 1);
+					const auto val = next_comma == std::string::npos
+						? line.substr(comma + 1)
+						: line.substr(comma + 1, next_comma - (comma + 1));
 					parsed_lightset[key] = val;
 				}
 			}
@@ -899,7 +902,7 @@ namespace zonetool::convert::h1_iw7
 					alias.flags.channel = is_3d ? chan_3d : chan_2d;
 					alias.flags.type = (streamed || flac_bytes.size() > 512u * 1024u) ? target::SAT_STREAMED : target::SAT_LOADED;
 					alias.flags.looping = is_loop ? ((is_rand_loop || is_3d) ? 3u : 1u) : 0u;
-					alias.flags.ignoreDistanceCheck = is_loop ? 1u : 0u;
+					alias.flags.ignoreDistanceCheck = 1u;
 
 					alias.probability = src.probability > 0.0f ? src.probability : 1.0f;
 					alias.volumeFalloffCurveIndex = is_3d ? vf_exp40 : vf_default;
@@ -980,26 +983,42 @@ namespace zonetool::convert::h1_iw7
 			const auto effects = target::particle_system::port_createfx(fx_gsc, createfx_gsc);
 
 			std::vector<std::string> dumped_anims;
+			std::unordered_set<std::string> dumped_anim_set;
 			std::string anim_precache;
 			std::string anim_body;
-			for (const auto& anim : target::clip_map::scriptable_anims())
+			const auto add_precache_anim = [&](const std::string& anim) -> bool
 			{
+				if (anim.empty())
+				{
+					return false;
+				}
+				if (dumped_anim_set.contains(anim))
+				{
+					return true;
+				}
 				if (const auto* parts = source::db_find_x_asset_header_safe(source::ASSET_TYPE_XANIMPARTS, anim.c_str()).parts)
 				{
 					if (dump_h1_xanim_to_iw7(parts))
 					{
+						dumped_anim_set.insert(anim);
 						dumped_anims.push_back(anim);
 						anim_precache += std::format("\n    precachempanim( \"{}\" );", anim);
-						anim_body += std::format("\n    foreach ( ent in getentarray( \"zt_anim_{}\", \"targetname\" ) )\n        ent scriptmodelplayanim( \"{}\" );",
-							anim, anim);
+						return true;
 					}
 				}
-			}
-			const auto anim_func = anim_body.empty() ? std::string{} : std::format("\nzt_play_animated_models()\n{{\n    wait( 0.05 );{}\n}}\n", anim_body);
-			level::dump_net_const_strings(dumped_anims);
-			g_script_anims = dumped_anims;
-			g_script_models.clear();
+				return false;
+			};
 
+			for (const auto& anim : target::clip_map::scriptable_anims())
+			{
+				if (add_precache_anim(anim))
+				{
+					anim_body += std::format("\n    foreach ( ent in getentarray( \"zt_anim_{}\", \"targetname\" ) )\n        ent scriptmodelplayanim( \"{}\" );",
+						anim, anim);
+				}
+			}
+
+			g_script_models.clear();
 			{
 				const auto ents_path = filesystem::get_dump_path() + std::format("maps\\mp\\{}.d3dbsp.ents", map);
 				std::string ents_text;
@@ -1028,8 +1047,70 @@ namespace zonetool::convert::h1_iw7
 						ncs_mdl["stringList"] = std::vector<std::string>(mdl_names.begin(), mdl_names.end());
 						utils::io::write_file(filesystem::get_dump_path() + "netconststrings\\ncs_mdl_level.json", ncs_mdl.dump(4), false);
 					}
+
+					std::set<std::string> param_anim_targets;
+					bool has_roofvent = false;
+					const std::regex kv_re(R"re((?:^|\n)(?:"([^"]+)"|(\d+))\s+"([^"]*)")re");
+					std::size_t pos = 0;
+					while ((pos = ents_text.find('{', pos)) != std::string::npos)
+					{
+						const auto end_pos = ents_text.find('}', pos + 1);
+						if (end_pos == std::string::npos)
+						{
+							break;
+						}
+						const auto block = ents_text.substr(pos + 1, end_pos - pos - 1);
+						pos = end_pos + 1;
+
+						std::string classname, targetname, model_name, script_params;
+						for (std::sregex_iterator it(block.begin(), block.end(), kv_re), end; it != end; ++it)
+						{
+							const auto k = (*it)[1].matched ? (*it)[1].str() : (*it)[2].str();
+							const auto v = (*it)[3].str();
+							if (k == "157" || k == "classname") classname = v;
+							else if (k == "822" || k == "targetname") targetname = v;
+							else if (k == "497" || k == "model") model_name = v;
+							else if (k == "61049" || k == "script_parameters") script_params = v;
+						}
+						if (classname != "script_model")
+						{
+							continue;
+						}
+						if (!targetname.empty() && !script_params.empty() && add_precache_anim(script_params))
+						{
+							param_anim_targets.insert(targetname);
+						}
+						if (model_name == "com_roofvent2_animated" && targetname == "animated_model")
+						{
+							has_roofvent = true;
+						}
+					}
+
+					for (const auto& tname : param_anim_targets)
+					{
+						anim_body += std::format(
+							"\n    foreach ( ent in getentarray( \"{}\", \"targetname\" ) )\n"
+							"    {{\n"
+							"        if ( isdefined( ent.script_parameters ) )\n"
+							"            ent scriptmodelplayanim( ent.script_parameters );\n"
+							"    }}",
+							tname);
+					}
+					if (has_roofvent && add_precache_anim("roofvent_rotate"))
+					{
+						anim_body +=
+							"\n    foreach ( ent in getentarray( \"animated_model\", \"targetname\" ) )\n"
+							"    {\n"
+							"        if ( ent.model == \"com_roofvent2_animated\" )\n"
+							"            ent scriptmodelplayanim( \"roofvent_rotate\" );\n"
+							"    }";
+					}
 				}
 			}
+
+			const auto anim_func = anim_body.empty() ? std::string{} : std::format("\nzt_play_animated_models()\n{{\n    wait( 0.05 );{}\n}}\n", anim_body);
+			level::dump_net_const_strings(dumped_anims);
+			g_script_anims = dumped_anims;
 
 			std::vector<map_loop_sound> loop_sounds;
 			std::vector<map_interval_sound> interval_sounds;

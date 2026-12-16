@@ -69,6 +69,7 @@ namespace zonetool::h1
 						shared::source_brush out{};
 						out.bounds = to_bounds(brushes.brushBounds[b]);
 						out.contents = brushes.brushContents ? brushes.brushContents[b] : 0;
+						out.glass_piece_index = brush.glassPieceIndex;
 						std::memcpy(out.axial_material, brush.axialMaterialNum, sizeof(out.axial_material));
 
 						for (auto i = 0; brush.sides && i < brush.numsides; i++)
@@ -419,7 +420,8 @@ namespace zonetool::h1
 						new_asset->dynEntGlobalIdList[list] = allocator.allocate_array<target::DynEntityGlobalId>(new_asset->dynEntCountTotal);
 					}
 
-					auto dropped = 0u;
+					std::array<unsigned int, DYNENT_TYPE_COUNT> dropped{};
+					auto destruct_as_clutter = 0u;
 					std::unordered_set<std::string> clutter_models;
 					for (auto list = 0; list < 2; list++)
 					{
@@ -431,6 +433,8 @@ namespace zonetool::h1
 							switch (dynent_def->type)
 							{
 							case DYNENT_TYPE_CLUTTER:
+							case DYNENT_TYPE_DESTRUCT: // IW7 has no destruct dynents
+								destruct_as_clutter += dynent_def->type == DYNENT_TYPE_DESTRUCT;
 								new_dynent_def->type = target::DYNENT_TYPE_CLUTTER;
 								std::memcpy(&new_dynent_def->initialPose, &dynent_def->pose, sizeof(GfxPlacement));
 								if (dynent_def->baseModel && dynent_def->baseModel->name && *dynent_def->baseModel->name)
@@ -446,7 +450,7 @@ namespace zonetool::h1
 								break;
 							default:
 								new_dynent_def->type = target::DYNENT_TYPE_INVALID;
-								dropped++;
+								dropped[dynent_def->type < DYNENT_TYPE_COUNT ? dynent_def->type : DYNENT_TYPE_INVALID]++;
 								break;
 							}
 
@@ -482,9 +486,16 @@ namespace zonetool::h1
 						}
 					}
 
-					if (dropped)
+					if (destruct_as_clutter)
 					{
-						ZONETOOL_WARNING("mapents: %u dynents of a type IW7 has no conversion for (destruct, scriptable, linked)", dropped);
+						ZONETOOL_WARNING("mapents: %u destruct dynents converted to clutter, they do not break", destruct_as_clutter);
+					}
+					for (auto type = 0; type < DYNENT_TYPE_COUNT; type++)
+					{
+						if (dropped[type])
+						{
+							ZONETOOL_WARNING("mapents: %u dynents of type %d are not converted", dropped[type], type);
+						}
 					}
 					ZONETOOL_INFO("mapents: dynents %u + %u (%u reserved)", new_asset->dynEntCount[0], new_asset->dynEntCount[1], reserved_dynents);
 

@@ -13,6 +13,7 @@ namespace zonetool::h1
 				std::string alpha;
 			};
 
+			zonetool::iw7::TextureSemantic convert_semantic(unsigned char semantic);
 			zonetool::iw7::GfxImage* convert(GfxImage* asset, utils::memory::allocator& allocator);
 			void dump(GfxImage* asset);
 			void dump_scaled_bc6h_cube(GfxImage* asset, float scale);

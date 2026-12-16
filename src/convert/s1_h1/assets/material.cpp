@@ -14,13 +14,9 @@ namespace zonetool::s1
 	{
 		namespace material
 		{
-			std::uint8_t convert_material_type(std::uint8_t material_type)
+			std::uint8_t convert_camera_region(const std::uint8_t camera_region)
 			{
-				if (material_type == CAMERA_REGION_NONE)
-				{
-					return zonetool::h1::CAMERA_REGION_NONE;
-				}
-				return material_type;
+				return camera_region == CAMERA_REGION_NONE ? zonetool::h1::CAMERA_REGION_NONE : camera_region;
 			}
 
 			zonetool::h1::Material* convert(Material* asset, utils::memory::allocator& allocator)
@@ -47,8 +43,8 @@ namespace zonetool::s1
 				new_asset->constantCount = asset->constantCount;
 				new_asset->stateBitsCount = asset->stateBitsCount;
 				new_asset->stateFlags = asset->stateFlags; // convert?
-				new_asset->cameraRegion = asset->cameraRegion; // convert?
-				new_asset->materialType = convert_material_type(asset->materialType);
+				new_asset->cameraRegion = convert_camera_region(asset->cameraRegion);
+				new_asset->materialType = asset->materialType; // same numbering as H1
 				new_asset->layerCount = asset->layerCount;
 				new_asset->assetFlags = asset->assetFlags; // convert?
 

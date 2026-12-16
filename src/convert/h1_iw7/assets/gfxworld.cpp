@@ -60,8 +60,7 @@ namespace zonetool::h1
 		{
 			bool uses_lightmap(const Material* material)
 			{
-				return !material || !material->techniqueSet || !material->techniqueSet->name
-					|| !std::strstr(material->techniqueSet->name, "_nolm_");
+				return source_techset_name(material).find("_nolm_") == std::string_view::npos;
 			}
 
 			std::string clean_name(const std::string& name)
@@ -1247,8 +1246,7 @@ namespace zonetool::h1
 					for (auto i = 0; i < model->numsurfs; i++)
 					{
 						const auto* material = model->materialHandles[i];
-						if (material && material->techniqueSet && material->techniqueSet->name
-							&& is_lightmapped_surface_ts(material->techniqueSet->name))
+						if (is_lightmapped_surface_ts(source_techset_name(material)))
 						{
 							return true;
 						}
@@ -1266,11 +1264,11 @@ namespace zonetool::h1
 					for (auto i = 0; i < model->numsurfs; i++)
 					{
 						const auto* material = model->materialHandles[i];
-						if (!material || !material->techniqueSet || !material->techniqueSet->name)
+						const auto ts = source_techset_name(material);
+						if (ts.empty())
 						{
 							return false;
 						}
-						const std::string_view ts = material->techniqueSet->name;
 						if (ts == "ml_shadowcaster" || ts == "m_shadowcaster")
 						{
 							continue;
@@ -1294,11 +1292,11 @@ namespace zonetool::h1
 					for (auto i = 0; i < model->numsurfs; i++)
 					{
 						const auto* material = model->materialHandles[i];
-						if (!material || !material->techniqueSet || !material->techniqueSet->name)
+						const auto ts = source_techset_name(material);
+						if (ts.empty())
 						{
 							return false;
 						}
-						const std::string_view ts = material->techniqueSet->name;
 						if (ts == "m_shadowcaster")
 						{
 							continue;
@@ -1328,8 +1326,7 @@ namespace zonetool::h1
 					for (auto i = 0; i < model->numsurfs; i++)
 					{
 						const auto* material = model->materialHandles[i];
-						if (material && material->techniqueSet && material->techniqueSet->name
-							&& std::string_view(material->techniqueSet->name).find("_flag") != std::string_view::npos)
+						if (source_techset_name(material).find("_flag") != std::string_view::npos)
 						{
 							return true;
 						}

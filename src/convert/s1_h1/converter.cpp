@@ -4,6 +4,7 @@
 #include <game.hpp>
 #include <utils/io.hpp>
 #include <h1/zone/loader.hpp>
+#include <s1/zone/loader.hpp>
 
 namespace zonetool::s1::converter::h1
 {
@@ -157,6 +158,13 @@ namespace zonetool::convert::s1_h1
 			new_asset.entryCount = 0;
 			new_asset.stringList = nullptr;
 			zonetool::h1::net_const_strings::dump(&new_asset);
+		}
+
+		void drop_unconverted_asset(const zonetool::s1::XAssetType type, const void* header)
+		{
+			const auto* name = zonetool::s1::get_asset_name(type, header);
+			ZONETOOL_WARNING("%s \"%s\" is not converted, dropping it", zonetool::s1::type_to_string(type), name);
+			zonetool::s1::converter::h1::remove_csv_row(zonetool::s1::type_to_string(type), name);
 		}
 
 		void dump_asset(const std::int32_t type, void* header)
@@ -330,6 +338,7 @@ namespace zonetool::convert::s1_h1
 				source::loaded_sound::dump(header_as<source::LoadedSound>(header));
 				break;
 			default:
+				drop_unconverted_asset(static_cast<source::XAssetType>(type), header);
 				break;
 			}
 		}

@@ -18,12 +18,16 @@ namespace zonetool::h1
 				new_asset->__name__ = asset->__name__->name; \
 			}
 
-#define COPY_EFFECT(__name__) \
-			new_asset->__name__.type = zonetool::iw7::FX_COMBINED_VFX; \
-			if (asset->__name__) \
-			{ \
-				new_asset->__name__.u.vfx = allocator.allocate<zonetool::iw7::ParticleSystemDef>(); \
-				new_asset->__name__.u.vfx->name = asset->__name__->name; \
+			namespace
+			{
+				zonetool::iw7::FxCombinedDef stock_glass_effect(const char* name, utils::memory::allocator& allocator)
+				{
+					zonetool::iw7::FxCombinedDef effect{};
+					effect.type = zonetool::iw7::FX_COMBINED_VFX;
+					effect.u.vfx = allocator.allocate<zonetool::iw7::ParticleSystemDef>();
+					effect.u.vfx->name = name;
+					return effect;
+				}
 			}
 
 			zonetool::iw7::FxWorld* convert(FxWorld* asset, utils::memory::allocator& allocator)
@@ -66,16 +70,12 @@ namespace zonetool::h1
 						particle_system::require_material(asset->glassSys.defs[i].materialShattered->name);
 					}
 
-					//if (asset->glassSys.defs[i].physPreset)
-					//{
-					//	new_asset->glassSys.defs[i].physicsAsset = allocator.allocate<zonetool::iw7::PhysicsAsset>();
-					//	new_asset->glassSys.defs[i].physicsAsset->name = asset->glassSys.defs[i].physPreset->name;
-					//}
-					new_asset->glassSys.defs[i].physicsAsset = nullptr;
+					new_asset->glassSys.defs[i].physicsAsset = allocator.allocate<zonetool::iw7::PhysicsAsset>();
+					new_asset->glassSys.defs[i].physicsAsset->name = "glasschunkdummydefault"; // TODO: ... speaks for itself
 
-					COPY_EFFECT(glassSys.defs[i].pieceBreakEffect);
-					COPY_EFFECT(glassSys.defs[i].shatterEffect);
-					COPY_EFFECT(glassSys.defs[i].shatterSmallEffect);
+					new_asset->glassSys.defs[i].pieceBreakEffect = stock_glass_effect("vfx/code/glass/glass_shatter_piece", allocator); // TODO: stock IW7 vfx by name
+					new_asset->glassSys.defs[i].shatterEffect = stock_glass_effect("vfx/code/glass/glass_shatter_64x64", allocator);
+					new_asset->glassSys.defs[i].shatterSmallEffect = stock_glass_effect("vfx/code/glass/glass_shatter_32x32", allocator);
 
 					COPY_SOUND(glassSys.defs[i].damagedSound);
 					COPY_SOUND(glassSys.defs[i].destroyedSound);
@@ -104,7 +104,6 @@ namespace zonetool::h1
 			}
 
 #undef COPY_SOUND
-#undef COPY_EFFECT
 
 			void dump(FxWorld* asset)
 			{

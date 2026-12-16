@@ -84,6 +84,69 @@ namespace zonetool::s1
 				return {decomp_data.begin(), decomp_data.end()};
 			}
 
+			std::string extract_script_model_anims(const std::string& source)
+			{
+				if (source.find("scriptmodelplayanim") == std::string::npos)
+				{
+					return {};
+				}
+
+				static const std::regex ent_array_re(R"re(getentarray\(\s*"([^"]+)"\s*,\s*"targetname"\s*\))re");
+				static const std::regex default_anim_re(R"re(=\s*"([^"]+)"\s*;\s*(?:\r?\n\s*)+if\s*\(\s*isdefined\(\s*[\w\.]+\.script_parameters\s*\)\s*\))re");
+
+				std::string body;
+				std::unordered_set<std::string> seen;
+
+				std::size_t pos = 0;
+				while ((pos = source.find("\n{", pos)) != std::string::npos)
+				{
+					const auto end_pos = source.find("\n}", pos + 2);
+					if (end_pos == std::string::npos)
+					{
+						break;
+					}
+					const auto fn_body = source.substr(pos + 2, end_pos - (pos + 2));
+					pos = end_pos + 2;
+
+					if (fn_body.find("script_parameters") == std::string::npos)
+					{
+						continue;
+					}
+
+					std::string default_anim;
+					if (std::smatch m; std::regex_search(fn_body, m, default_anim_re))
+					{
+						default_anim = m[1].str();
+					}
+
+					for (std::sregex_iterator it(fn_body.begin(), fn_body.end(), ent_array_re), end; it != end; ++it)
+					{
+						const auto targetname = (*it)[1].str();
+						if (!seen.insert(targetname).second)
+						{
+							continue;
+						}
+						body += std::format(
+							"    foreach ( ent in getentarray( \"{}\", \"targetname\" ) )\n"
+							"    {{\n"
+							"        anim_name = \"{}\";\n"
+							"        if ( isdefined( ent.script_parameters ) )\n"
+							"            anim_name = ent.script_parameters;\n"
+							"        if ( anim_name != \"\" )\n"
+							"            ent scriptmodelplayanim( anim_name );\n"
+							"    }}\n",
+							targetname, default_anim);
+					}
+				}
+
+				if (body.empty())
+				{
+					return {};
+				}
+
+				return std::format("\nzt_play_script_model_anims()\n{{\n    wait 0.05;\n{}}}\n", body);
+			}
+
 			void dump_as_gsc(ScriptFile* asset)
 			{
 				const auto name = convert_name(asset->name);
@@ -91,19 +154,33 @@ namespace zonetool::s1
 				auto decompiled_data = decompile_script(asset);
 				if (name == std::format("maps/mp/{}.gsc", map))
 				{
+					const auto anim_func = extract_script_model_anims(decompiled_data);
 					decompiled_data = make_map_setup_script(map, decompiled_data, {.ambient_play = "ambientplay", .keep_dvars = true});
+					if (!anim_func.empty())
+					{
+						const auto close_main = decompiled_data.find("\n}");
+						if (close_main != std::string::npos)
+						{
+							decompiled_data.insert(close_main, "\n    level thread zt_play_script_model_anims();");
+						}
+						decompiled_data += anim_func;
+					}
 				}
 
 				filesystem::file file(name);
 				file.open("wb");
 				file.write(decompiled_data.data(), decompiled_data.size());
 				file.close();
+
+				remove_csv_row("scriptfile", asset->name);
+				add_csv_row("rawfile", name);
 			}
 
 			void dump(ScriptFile* asset)
 			{
 				if (db_find_x_asset_header_safe(ASSET_TYPE_RAWFILE, convert_name(asset->name)).data)
 				{
+					remove_csv_row("scriptfile", asset->name);
 					return;
 				}
 

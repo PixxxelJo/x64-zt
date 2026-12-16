@@ -244,51 +244,37 @@ namespace zonetool::h1
 				}
 			}
 
-			zonetool::iw7::TextureSemantic convert(IMG_TS ts)
+			zonetool::iw7::TextureSemantic convert(const unsigned char ts)
 			{
 				switch (ts)
 				{
 				case TS_2D:
 					return zonetool::iw7::TS_2D;
-					break;
 				case TS_FUNCTION:
 					return zonetool::iw7::TS_FUNCTION;
-					break;
 				case TS_COLOR_MAP:
+				case 17: // S1/H1 emissive map
 					return zonetool::iw7::TS_COLOR_MAP;
-					break;
 				case TS_DETAIL_MAP:
 					return zonetool::iw7::TS_DETAIL_MAP;
-					break;
 				case TS_NORMAL_MAP:
 					return zonetool::iw7::TS_NORMAL_MAP;
-					break;
+				case TS_SPECULAR_MAP:
+					return zonetool::iw7::TS_SPECULAR_MAP;
+				case TS_OCEANFLOW_DISPLACEMENT_MAP:
+				case TS_OCEAN_DISPLACEMENT_MAP:
+				case TS_DISPLACEMENT_MAP:
+					return zonetool::iw7::TS_DISPLACEMENT_MAP;
+				case TS_PARALLAX_MAP:
+					return zonetool::iw7::TS_PARALLAX_MAP;
 				case TS_UNUSED_2:
 				case TS_UNUSED_3:
 				case TS_UNUSED_4:
 				case TS_UNUSED_5:
-					return zonetool::iw7::TS_UNUSED_4;
-					break;
-				case TS_SPECULAR_MAP:
-					return zonetool::iw7::TS_SPECULAR_MAP;
-					break;
-				case TS_OCEANFLOW_DISPLACEMENT_MAP:
-					return zonetool::iw7::TS_DISPLACEMENT_MAP;
 				case TS_WATER_MAP:
-					return zonetool::iw7::TS_UNUSED_10;
-					break;
-				case TS_OCEAN_DISPLACEMENT_MAP:
-					return zonetool::iw7::TS_DISPLACEMENT_MAP;
-					break;
-				case TS_DISPLACEMENT_MAP:
-					return zonetool::iw7::TS_DISPLACEMENT_MAP;
-					break;
-				case TS_PARALLAX_MAP:
-					return zonetool::iw7::TS_PARALLAX_MAP;
-					break;
+				default:
+					return zonetool::iw7::TS_2D;
 				}
-
-				return zonetool::iw7::TS_2D;
 			}
 
 			void decode_bc5_snorm_channel(const std::uint8_t* src, float* out)
@@ -549,6 +535,11 @@ namespace zonetool::h1
 				});
 			}
 
+			zonetool::iw7::TextureSemantic convert_semantic(const unsigned char semantic)
+			{
+				return convert(semantic);
+			}
+
 			zonetool::iw7::GfxImage* convert(GfxImage* asset, utils::memory::allocator& allocator)
 			{
 				auto* new_asset = allocator.allocate<zonetool::iw7::GfxImage>();
@@ -557,7 +548,7 @@ namespace zonetool::h1
 				COPY_VALUE(imageFormat);
 				new_asset->flags = 0;
 				COPY_VALUE_CAST(mapType); // this should be the same up till the new value
-				new_asset->semantic = convert((IMG_TS)asset->semantic);
+				new_asset->semantic = convert(asset->semantic);
 				new_asset->category = zonetool::iw7::GfxImageCategory(asset->category > 4 ? asset->category + 1 : asset->category);
 				COPY_VALUE_CAST(picmip);
 				COPY_VALUE_CAST(cardMemory);
@@ -710,7 +701,7 @@ namespace zonetool::h1
 						}
 
 						auto& pixel_data = *pixels;
-						const auto converted_semantic = convert((IMG_TS)image->semantic);
+						const auto converted_semantic = convert(image->semantic);
 						if (image->imageFormat == DXGI_FORMAT_BC5_SNORM && converted_semantic == zonetool::iw7::TS_NORMAL_MAP)
 						{
 							const timing::scoped_bucket b(g_img_acc, "streamed:transcode_bc5_nml");

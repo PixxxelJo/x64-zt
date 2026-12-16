@@ -112,7 +112,7 @@ namespace zonetool::h1
 					}
 					if (mat->techniqueSet && mat->techniqueSet->name)
 					{
-						return std::strcmp(mat->techniqueSet->name, "post_spritelight") == 0;
+						return source_techset_name(mat) == "post_spritelight";
 					}
 					return std::strcmp(mat->name, "fx_post_light_sprite") == 0;
 				}
@@ -1798,7 +1798,7 @@ namespace zonetool::h1
 
 					const bool used_lit = mat_used_lit.contains(name);
 					const bool used_unlit = mat_used_unlit.contains(name);
-					const std::string_view ts = mat->techniqueSet && mat->techniqueSet->name ? mat->techniqueSet->name : "";
+					const auto ts = source_techset_name(mat);
 					const bool is_blend_fx = ts.starts_with("effect_") && ts.find("_add") == std::string_view::npos;
 
 					if (used_unlit && !used_lit && is_blend_fx)

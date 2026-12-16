@@ -157,6 +157,7 @@ namespace zonetool::h1
 
 					{"wc_tools_r0c0ct0",                       {"w_tools_r0c0"}}, // wc_tools_r0c0
 					{"tools_cso_hss_b0c0ct0",                  {"wc_unlit_blend_lin_ndw_ua"}},
+					{"tools_hss_b0c0ct0",                      {"wc_unlit_blend_lin_ndw_ua"}},
 
 					{"mc_shadowcaster",                        {"m_shadowcaster"}},
 					{"mc_shadowcaster_atest",                  {"m_shadowcaster"}},
@@ -204,10 +205,10 @@ namespace zonetool::h1
 					{"m_l_sm_heat_ndw_b0c0sd0_cltrans",         {"mo_l_sm_ndw_blend_i0c0s0"}},
 					{"m_l_sm_lmpb_ndw_b0c0n0sd0sr0_cltrans_sst",{"mo_l_sm_ndw_blend_i0c0s0n0"}},
 					{"m_l_sm_lmpb_ndw_b0c0sd0_cltrans_sst",     {"mo_l_sm_ndw_blend_i0c0s0"}},
-					{"m_l_sm_lmpb_ndw_ba0c0n0sd0_cltrans",      {"mo_l_sm_ndw_blend_i0c0s0n0"}},
+					{"m_l_sm_lmpb_ndw_ba0c0n0sd0_cltrans",      {"mo_l_sm_ndw_blendadd_i0c0s0n0"}},
 					{"m_l_sm_lmpb_ndw_b0c0n0sd0_cltrans",       {"mo_l_sm_ndw_blend_i0c0s0n0"}},
 					{"m_l_sm_lmpb_ndw_b0c0n0sd0om0_cltrans",    {"mo_l_sm_ndw_blend_i0c0s0n0"}},
-					{"m_l_sm_lmpb_ndw_ba0c0n0sd0sr0om0_cltrans",{"mo_l_sm_ndw_blend_i0c0s0n0"}},
+					{"m_l_sm_lmpb_ndw_ba0c0n0sd0sr0om0_cltrans",{"mo_l_sm_ndw_blendadd_i0c0s0n0"}},
 					{"m_l_sm_lmpb_ndw_b0c0n0sd0om0fo0_cltrans", {"mo_l_sm_ndw_blend_i0c0s0n0"}},
 
 					{"wc_l_sm_lmpb_ndw_b0c0_nfwpf_frt_aat",               {"wc_l_sm_ndw_blend_i0c0"}},
@@ -278,6 +279,7 @@ namespace zonetool::h1
 					{18, 18},   // ? (trans begin)
 					{19, 19},   // ?
 					{20, 2},    // cloth translucency
+					{22, 19},   // TODO: unproven, S1 bowl water
 					{26, 25},   // window inside
 					{27, 26},   // window outside
 					{28, 27},   // cloud 1
@@ -509,7 +511,7 @@ namespace zonetool::h1
 					}
 					if (techset.starts_with("effect") || techset.starts_with("particle") ||
 						techset.starts_with("distortion") || techset.starts_with("cloud") ||
-						techset == "radialblur_sprite")
+						techset.starts_with("radialblur_sprite") || techset.starts_with("post_light") || techset.starts_with("post_spritelight"))
 					{
 						if (techset.find("_add") != std::string::npos)
 						{
@@ -582,15 +584,20 @@ namespace zonetool::h1
 					if (has_n0) ch += "n0";
 					if (ch == "i0") ch = "i0c0";
 
+					const bool is_blendadd = (techset.find("_ba0") != std::string::npos);
 					const bool is_blend = (techset.find("_ndw") != std::string::npos) ||
 						(techset.find("_b0") != std::string::npos) ||
-						(techset.find("_ba0") != std::string::npos) ||
+						is_blendadd ||
 						(techset.find("_im") != std::string::npos);
 					const bool is_atest = (techset.find("_t0") != std::string::npos) && !is_blend;
 					const bool has_misv = techset.find("_misv") != std::string::npos;
 
 					if (is_world)
 					{
+						if (is_blendadd && has_s0)
+						{
+							return "wc_l_sm_ndw_blendadd_i0c0s0_nop";
+						}
 						if (is_blend && techset.find("v0") != std::string::npos)
 						{
 							return techset.find("om0") != std::string::npos ? "wc_l_sm_ndw_blend_i0c0s0o0n0v0p0" : "wc_l_sm_ndw_blend_i0c0s0n0v0p0";
@@ -626,6 +633,20 @@ namespace zonetool::h1
 					if (is_blend)
 					{
 						const bool has_vcol = techset.starts_with("mc_") || techset.starts_with("mv");
+						if (is_blendadd)
+						{
+							if (has_vcol && has_s0 && !has_n0)
+							{
+								return "mco_l_sm_ndw_blendadd_i0c0s0";
+							}
+							if (!has_vcol)
+							{
+								if (has_s0 && has_n0) return "mo_l_sm_ndw_blendadd_i0c0s0n0";
+								if (has_s0) return "mo_l_sm_ndw_blendadd_i0c0s0";
+								if (has_n0) return "mo_l_sm_ndw_blendadd_i0c0n0";
+								return "mo_l_sm_ndw_blendadd_i0c0";
+							}
+						}
 						return (has_vcol ? "mco_l_sm_ndw_blend_" : "mo_l_sm_ndw_blend_") + ch;
 					}
 					if (is_atest)
@@ -1117,7 +1138,7 @@ namespace zonetool::h1
 						if (layer.specular)
 						{
 							const auto* spec = find_texture(asset, specular_hashes[i]);
-							const auto spec_name = spec && asset->techniqueSet && asset->techniqueSet->name && is_legacy_specular_material(asset, asset->techniqueSet->name)
+							const auto spec_name = spec && asset->techniqueSet && asset->techniqueSet->name && is_legacy_specular_material(asset, source_techset_name(asset))
 								? gfximage::dump_legacy_specular(spec->u.image, get_env_map_min(asset))
 								: source_image(specular_hashes[i], "$zero");
 							add(specular_hashes[i], zonetool::iw7::TS_SPECULAR_MAP, 's', i, spec_name);
@@ -1218,6 +1239,22 @@ namespace zonetool::h1
 					return table;
 				}
 
+				bool is_glass_def_material(const char* name)
+				{
+					auto found = false;
+					db_enum_assets(ASSET_TYPE_FXWORLD, [&](void* header)
+					{
+						const auto* world = static_cast<FxWorld*>(header);
+						for (auto i = 0u; i < world->glassSys.defCount && !found; i++)
+						{
+							const auto& def = world->glassSys.defs[i];
+							found = (def.material && !std::strcmp(def.material->name, name))
+								|| (def.materialShattered && !std::strcmp(def.materialShattered->name, name));
+						}
+					});
+					return found;
+				}
+
 				std::uint8_t convert_sortkey(const std::uint8_t sort_key)
 				{
 					if (mapped_sort_keys.find(sort_key) != mapped_sort_keys.end())
@@ -1282,7 +1319,7 @@ namespace zonetool::h1
 				bool is_packed_p0 = false;
 				if (asset->techniqueSet)
 				{
-					techset = asset->techniqueSet->name;
+					techset = source_techset_name(asset);
 					bool result = true;
 					iw7_techset = get_iw7_techset(techset, false, true, false, &result, force_unlit_effect);
 					if (!result)
@@ -1295,6 +1332,11 @@ namespace zonetool::h1
 					if (layered)
 					{
 						iw7_techset = layered->name;
+					}
+
+					if (iw7_techset.starts_with("mo_") && is_glass_def_material(asset->name))
+					{
+						iw7_techset = "m_" + iw7_techset.substr(3); // glass pieces have no self-vis data
 					}
 
 					const bool is_effect_ts = iw7_techset.starts_with("eq_") || iw7_techset.starts_with("particle_cloud_");
@@ -1744,7 +1786,7 @@ namespace zonetool::h1
 					}
 					else
 					{
-						image["semantic"] = asset->textureTable[i].semantic;
+						image["semantic"] = static_cast<unsigned char>(gfximage::convert_semantic(asset->textureTable[i].semantic));
 						image["samplerState"] = asset->textureTable[i].samplerState;
 						image["lastCharacter"] = asset->textureTable[i].nameEnd;
 						image["firstCharacter"] = asset->textureTable[i].nameStart;
@@ -1922,7 +1964,7 @@ namespace zonetool::h1
 					new_asset->textureTable[i].nameStart = asset->textureTable[i].nameStart;
 					new_asset->textureTable[i].nameEnd = asset->textureTable[i].nameEnd;
 					new_asset->textureTable[i].samplerState = asset->textureTable[i].samplerState;
-					new_asset->textureTable[i].semantic = asset->textureTable[i].semantic;
+					new_asset->textureTable[i].semantic = static_cast<unsigned char>(gfximage::convert_semantic(asset->textureTable[i].semantic));
 					new_asset->textureTable[i].image = allocator.allocate<zonetool::iw7::GfxImage>();
 					new_asset->textureTable[i].image->name = asset->textureTable[i].u.image->name;
 				}
@@ -1986,7 +2028,7 @@ namespace zonetool::h1
 					return {};
 				}
 
-				const auto layered = find_layered_world_techset(asset->techniqueSet->name);
+				const auto layered = find_layered_world_techset(std::string(source_techset_name(asset)));
 				if (!layered)
 				{
 					return {};

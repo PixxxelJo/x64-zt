@@ -86,6 +86,7 @@ namespace zonetool::iw7
 			unsigned short axial_material[2][3];
 			bounds bounds;
 			int contents;
+			unsigned short glass_piece_index = 0;
 		};
 
 		struct source_leafbrush_node
