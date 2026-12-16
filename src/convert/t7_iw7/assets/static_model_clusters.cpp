@@ -2095,7 +2095,7 @@ namespace zonetool::t7
 				auto sum = 0;
 				for (auto k = 0; k < 4; k++)
 				{
-					out.index[k] = static_cast<unsigned char>(best[k].first == FLT_MAX ? best[0].second : best[k].second);
+					out.index[k] = static_cast<unsigned char>((best[k].first == FLT_MAX ? best[0].second : best[k].second) + 1);
 					out.weight[k] = static_cast<unsigned char>(std::floor(w[k] / total * 255.0f + 0.5f));
 					sum += out.weight[k];
 				}

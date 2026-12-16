@@ -170,7 +170,7 @@ namespace zonetool::t7
 			const auto angle = box->rotation * deg2rad + std::atan2(-forward[1], -forward[0]);
 			const auto sin_a = std::sin(angle), cos_a = std::cos(angle);
 			const auto flip = box->size < 0.0f;
-			const auto sun_luminance = sun->intensity * (0.2126f * sun->color[0] + 0.7152f * sun->color[1] + 0.0722f * sun->color[2]) * 0.72f;
+			const auto sun_luminance = sun->intensity * (0.2126f * sun->color[0] + 0.7152f * sun->color[1] + 0.0722f * sun->color[2]) * 0.72f / pi;
 			const float sky_scale[3] = { sun_luminance, sun_luminance, sun_luminance };
 
 			if (box->model && box->model->meshMaterials)

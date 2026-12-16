@@ -237,6 +237,7 @@ namespace zonetool::t7
 
 				struct screen_quad
 				{
+					const Material* mat = nullptr;
 					const world_material::bake::flipbook_screen* fb = nullptr;
 					float local_center[3] = {};
 					float local_u[3] = {};
@@ -244,6 +245,7 @@ namespace zonetool::t7
 					float local_n[3] = {};
 					float half_w = 0.0f;
 					float half_h = 0.0f;
+					float outward_sign = 1.0f;
 				};
 
 				const auto norm3 = [](float v[3]) -> float
@@ -382,16 +384,16 @@ namespace zonetool::t7
 								float cn[3] = {};
 								cross3(e1, e2, cn);
 								const auto area = std::sqrt(dot3(cn, cn));
+								face_n[0] += cn[0];
+								face_n[1] += cn[1];
+								face_n[2] += cn[2];
 								if (area > best_area)
 								{
 									best_area = area;
 									best_tri = ti;
-									face_n[0] = cn[0] / area;
-									face_n[1] = cn[1] / area;
-									face_n[2] = cn[2] / area;
 								}
 							}
-							if (best_area < 1.0f)
+							if (best_area < 1.0f || norm3(face_n) < 1e-4f)
 							{
 								continue;
 							}
@@ -445,10 +447,20 @@ namespace zonetool::t7
 							{
 								continue;
 							}
+							const auto un_dot = dot3(u_ax, face_n);
+							for (auto c = 0; c < 3; c++)
+							{
+								u_ax[c] -= face_n[c] * un_dot;
+							}
+							if (norm3(u_ax) < 1e-4f)
+							{
+								continue;
+							}
+							const auto vn_dot = dot3(v_up, face_n);
 							const auto uv_dot = dot3(v_up, u_ax);
 							for (auto c = 0; c < 3; c++)
 							{
-								v_up[c] -= u_ax[c] * uv_dot;
+								v_up[c] -= face_n[c] * vn_dot + u_ax[c] * uv_dot;
 							}
 							if (norm3(v_up) < 1e-4f)
 							{
@@ -466,8 +478,16 @@ namespace zonetool::t7
 								n_ax[1] = -n_ax[1];
 								n_ax[2] = -n_ax[2];
 							}
+							const auto vn_packed = static_cast<std::uint32_t>(verts[bt.Index1].VertexNormal);
+							float vert_n[3] = {
+								(static_cast<float>(vn_packed & 0x3FFu) - 512.0f) / 511.0f,
+								(static_cast<float>((vn_packed >> 10) & 0x3FFu) - 512.0f) / 511.0f,
+								(static_cast<float>((vn_packed >> 20) & 0x3FFu) - 512.0f) / 511.0f,
+							};
+							const auto outward_sign = (norm3(vert_n) > 1e-4f && dot3(n_ax, vert_n) < 0.0f) ? -1.0f : 1.0f;
 
-							float u_min = FLT_MAX, u_max = -FLT_MAX, v_min = FLT_MAX, v_max = -FLT_MAX, n_sum = 0.0f;
+							float u_min = FLT_MAX, u_max = -FLT_MAX, v_min = FLT_MAX, v_max = -FLT_MAX;
+							float n_min = FLT_MAX, n_max = -FLT_MAX;
 							std::unordered_set<unsigned short> comp_verts;
 							for (const auto ti : comp_tris)
 							{
@@ -482,19 +502,23 @@ namespace zonetool::t7
 								u_max = std::max(u_max, dot3(p, u_ax));
 								v_min = std::min(v_min, dot3(p, v_up));
 								v_max = std::max(v_max, dot3(p, v_up));
-								n_sum += dot3(p, n_ax);
+								const auto np = dot3(p, n_ax);
+								n_min = std::min(n_min, np);
+								n_max = std::max(n_max, np);
 							}
 							const auto u_mid = 0.5f * (u_min + u_max);
 							const auto v_mid = 0.5f * (v_min + v_max);
-							const auto n_mid = n_sum / static_cast<float>(comp_verts.size());
+							const auto n_front = outward_sign > 0.0f ? n_max : n_min;
 
 							screen_quad q{};
+							q.mat = mats[s];
 							q.fb = &fb_it->second;
 							q.half_w = 0.5f * (u_max - u_min);
 							q.half_h = 0.5f * (v_max - v_min);
+							q.outward_sign = outward_sign;
 							for (auto c = 0; c < 3; c++)
 							{
-								q.local_center[c] = u_ax[c] * u_mid + v_up[c] * v_mid + n_ax[c] * n_mid;
+								q.local_center[c] = u_ax[c] * u_mid + v_up[c] * v_mid + n_ax[c] * n_front;
 								q.local_u[c] = u_ax[c];
 								q.local_v[c] = v_up[c];
 								q.local_n[c] = n_ax[c];
@@ -519,6 +543,7 @@ namespace zonetool::t7
 					return c;
 				};
 
+				std::unordered_set<const Material*> placed_flipbooks;
 				for (auto i = 0u; i < world->dpvs.smodelCount; i++)
 				{
 					const auto& inst = world->dpvs.smodelDrawInsts[i];
@@ -529,6 +554,7 @@ namespace zonetool::t7
 					const auto& quads = extract_model(inst.model);
 					for (const auto& q : quads)
 					{
+						placed_flipbooks.insert(q.mat);
 						float wc[3] = {}, wu[3] = {}, wv[3] = {}, wn[3] = {};
 						rot_axis(inst.placement.axis, q.local_center, wc);
 						rot_axis(inst.placement.axis, q.local_u, wu);
@@ -661,7 +687,7 @@ namespace zonetool::t7
 						p.effect = bo3_key;
 						for (auto c = 0; c < 3; c++)
 						{
-							p.origin[c] = inst.placement.origin[c] + wc[c] * inst.placement.scale - wn[c] * 0.50f;
+							p.origin[c] = inst.placement.origin[c] + wc[c] * inst.placement.scale + wn[c] * (0.35f * q.outward_sign);
 						}
 						const float left[3] = { -wu[0], -wu[1], -wu[2] };
 						constexpr float rad_to_deg = 180.0f / 3.14159265358979f;
@@ -681,6 +707,47 @@ namespace zonetool::t7
 						}
 						p.delay_ms = 0;
 						out.push_back(std::move(p));
+					}
+				}
+				for (const auto& [mat, fb] : screens)
+				{
+					if (placed_flipbooks.contains(mat) || fb.emissive <= 0.0f)
+					{
+						continue;
+					}
+					auto clean = fb.material_name;
+					std::replace(clean.begin(), clean.end(), '*', '_');
+					const auto json_path = std::filesystem::path(filesystem::get_dump_path()) / "materials" / (clean + ".json");
+					std::ifstream in_file(json_path, std::ios::binary);
+					if (!in_file)
+					{
+						continue;
+					}
+					try
+					{
+						auto doc = ordered_json::parse(in_file);
+						in_file.close();
+						bool updated = false;
+						if (doc.contains("constantTable") && doc["constantTable"].is_array())
+						{
+							for (auto& entry : doc["constantTable"])
+							{
+								if (entry.value("nameHash", 0u) == 3944623239u && entry.contains("literal") && entry["literal"].is_array() && !entry["literal"].empty())
+								{
+									entry["literal"][0] = fb.emissive;
+									updated = true;
+								}
+							}
+						}
+						if (updated)
+						{
+							std::ofstream out_file(json_path, std::ios::binary | std::ios::trunc);
+							out_file << doc.dump(4);
+							ZONETOOL_INFO("flipbook %s: no planar quad placed, restored static emissive %.4f", fb.material_name.data(), fb.emissive);
+						}
+					}
+					catch (...)
+					{
 					}
 				}
 				return out;

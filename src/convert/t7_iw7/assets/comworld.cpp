@@ -258,6 +258,7 @@ namespace zonetool::t7
 						for (auto c = 0; c < 3; c++)
 						{
 							dst.origin[c] -= dst.dir[c] * shift_dist;
+							dst.bulbLength[c] = 0.0f;
 						}
 						const auto foot_scale = static_cast<double>(src.cut_off) / static_cast<double>(effective_cut_off);
 						const auto shifted_tan = tan_edge * foot_scale;

@@ -1000,7 +1000,7 @@ namespace zonetool::t7
 			for (auto m = 0u; m < smodels; m++)
 			{
 				const auto& own = static_model_clusters::light_probes(m);
-				first_slot[m + 1] = first_slot[m] + (own.empty() ? smodel_samples : static_cast<unsigned int>(own.size()) + 1);
+				first_slot[m + 1] = first_slot[m] + (own.empty() ? smodel_samples : static_cast<unsigned int>(own.size()) + 2);
 			}
 			pd.gpuVisibleProbesCount = first_slot[smodels];
 			pd.gpuVisibleProbePositions = allocator.allocate_array<zonetool::iw7::GfxGpuLightGridProbePosition>(std::max(1u, pd.gpuVisibleProbesCount));
@@ -1017,19 +1017,37 @@ namespace zonetool::t7
 					std::memcpy(&pd.gpuVisibleProbesData[slot], coeffs, sizeof(coeffs));
 				};
 				const auto first = first_slot[m];
-				for (auto k = 0u; k < own.size(); k++)
+				const auto samples = first_slot[m + 1] - first;
+				if (own.empty())
 				{
-					sh_coeffs sh;
-					probe_sh(lighting, own[k].data(), sun_visibility(own[k].data(), &m), sh);
-					put(first + k, own[k].data(), sh);
-					own_lit += sh[27] >= 0.5f;
+					for (auto k = 0u; k < samples; k++)
+					{
+						put(first + k, world->dpvs.smodelInsts[m].lightingOrigin, model_sh[m]);
+					}
+				}
+				else
+				{
+					sh_coeffs avg_sh{};
+					for (auto k = 0u; k < own.size(); k++)
+					{
+						sh_coeffs sh;
+						probe_sh(lighting, own[k].data(), sun_visibility(own[k].data(), &m), sh);
+						put(first + 1 + k, own[k].data(), sh);
+						for (auto c = 0u; c < avg_sh.size(); c++)
+						{
+							avg_sh[c] += sh[c];
+						}
+						own_lit += sh[27] >= 0.5f;
+					}
+					const auto inv = 1.0f / static_cast<float>(own.size());
+					for (auto& v : avg_sh)
+					{
+						v *= inv;
+					}
+					put(first, world->dpvs.smodelInsts[m].lightingOrigin, avg_sh);
+					put(first + 1 + static_cast<std::uint32_t>(own.size()), world->dpvs.smodelInsts[m].lightingOrigin, avg_sh);
 				}
 				own_probes += static_cast<unsigned int>(own.size());
-				const auto samples = first_slot[m + 1] - first;
-				for (auto k = static_cast<std::uint32_t>(own.size()); k < samples; k++)
-				{
-					put(first + k, world->dpvs.smodelInsts[m].lightingOrigin, model_sh[m]);
-				}
 				auto& inst = world->dpvs.smodelDrawInsts[m];
 				inst.firstProbe = first;
 				inst.unk2 = own.empty() ? 0 : 3;

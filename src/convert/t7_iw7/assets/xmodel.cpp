@@ -357,6 +357,7 @@ namespace zonetool::t7
 				}
 				new_asset->tagAngles = allocator.allocate_array<zonetool::iw7::XModelAngle>(bone_count - asset->numRootBones);
 				new_asset->tagPositions = allocator.allocate_array<zonetool::iw7::XModelTagPos>(bone_count - asset->numRootBones);
+				const auto* bo3_tag_pos = reinterpret_cast<const vec3_t*>(asset->tagPositions);
 				for (auto i = 0; i < bone_count - asset->numRootBones; i++)
 				{
 					const auto b = bo3_bone(i + asset->numRootBones) - asset->numRootBones;
@@ -364,9 +365,12 @@ namespace zonetool::t7
 					new_asset->tagAngles[i].y = QuatInt16::ToInt16(half_float::half_to_float(asset->tagAngles[b].y));
 					new_asset->tagAngles[i].z = QuatInt16::ToInt16(half_float::half_to_float(asset->tagAngles[b].z));
 					new_asset->tagAngles[i].base = QuatInt16::ToInt16(half_float::half_to_float(asset->tagAngles[b].w));
-					new_asset->tagPositions[i].x = asset->tagPositions[b].x;
-					new_asset->tagPositions[i].y = asset->tagPositions[b].y;
-					new_asset->tagPositions[i].z = asset->tagPositions[b].z;
+					if (bo3_tag_pos)
+					{
+						new_asset->tagPositions[i].x = bo3_tag_pos[b][0];
+						new_asset->tagPositions[i].y = bo3_tag_pos[b][1];
+						new_asset->tagPositions[i].z = bo3_tag_pos[b][2];
+					}
 				}
 				REINTERPRET_CAST_SAFE(partClassification);
 				if (asset->numCosmeticBones && asset->partClassification)
