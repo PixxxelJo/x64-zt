@@ -168,7 +168,7 @@ namespace zonetool
 
 	char* zone_buffer::write_str(const char* str)
 	{
-		if (this->mode == game::iw8 || this->mode == game::s4 || this->mode == game::iw9 || this->mode == game::jup)
+		if (this->mode == game::iw8 || this->mode == game::s4 || this->mode == game::iw9 || this->mode == game::jup || this->mode == game::t10)
 		{
 			return this->write_shared_str(str);
 		}
@@ -181,7 +181,7 @@ namespace zonetool
 
 	char* zone_buffer::write_str(const std::string& str)
 	{
-		if (this->mode == game::iw8 || this->mode == game::s4 || this->mode == game::iw9 || this->mode == game::jup)
+		if (this->mode == game::iw8 || this->mode == game::s4 || this->mode == game::iw9 || this->mode == game::jup || this->mode == game::t10)
 		{
 			return this->write_shared_str(str);
 		}
@@ -209,6 +209,11 @@ namespace zonetool
 	char* zone_buffer::write_str_raw(const std::string& str)
 	{
 		return write_str(str);
+	}
+
+	void zone_buffer::write_raw(const void* data, const std::size_t size)
+	{
+		this->write_data(data, size);
 	}
 
 	std::vector<std::uint8_t>* zone_buffer::buffer_raw()
@@ -342,7 +347,7 @@ namespace zonetool
 
 	std::uint32_t zone_buffer::write_scriptstring(const char* str)
 	{
-		if ((this->mode == game::iw8 || this->mode == game::s4 || this->mode == game::iw9 || this->mode == game::jup) && this->script_strings_.empty())
+		if ((this->mode == game::iw8 || this->mode == game::s4 || this->mode == game::iw9 || this->mode == game::jup || this->mode == game::t10) && this->script_strings_.empty())
 		{
 			this->script_strings_.push_back(nullptr);
 		}

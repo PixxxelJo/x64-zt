@@ -1,0 +1,11 @@
+; input cod24-cod.exe imagebase 0
+1000 95da800 .text type=2 perm=5
+95db000 a63da00 .rdata type=3 perm=4
+a63e000 12fb5b10 .data type=3 perm=6
+12fb6000 13234200 .pdata type=3 perm=4
+13235000 13235a00 buildinf type=3 perm=4
+13236000 1323e600 _RDATA type=3 perm=4
+1323f000 133aec00 .rsrc type=3 perm=4
+133af000 13403000 .reloc type=3 perm=4
+13403000 1340d000 .idata type=3 perm=6
+1340d000 205cb200 .text type=2 perm=5

@@ -17,6 +17,7 @@ This folder holds IDA text exports of the game executables that x64-zt supports.
 | `s4/1.10/` | S4 (Vanguard) 1.10, memory dump `vg_110_dump.exe`. Capstone output of `tools/re/pe_asm_dump.py`, not IDA. Addresses are true RVAs (the `s4` 1.14 dump uses RVA - 0x1000). |
 | `t7/ship/` | T7 (Black Ops 3) Steam, unpacked. Image base `0x140000000`. Accepts fastfile version `0x251` |
 | `t9/ship/` | T9 (Black Ops Cold War) ship |
+| `t10/s6/` | T10 (Black Ops 6) Season 6 Steam (TU22), memory dump `cod24-cod.exe` from `acts exe_dump`. Capstone output of `tools/re/pe_asm_dump.py`, not IDA. Addresses are RVAs |
 
 ## Rules for agents
 

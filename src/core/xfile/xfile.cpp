@@ -700,9 +700,10 @@ namespace zonetool::xfile
 		std::string_view read_jup_sections(const std::string_view data)
 		{
 			byte_reader reader(data);
-			if (reader.read_view(4) != "TAFF")
+			const auto magic = reader.read_view(4);
+			if (magic != "TAFF" && magic != "TAFA")
 			{
-				throw std::runtime_error("zone has no TAFF sections");
+				throw std::runtime_error("zone has no TAFF or TAFA sections");
 			}
 
 			const auto count = reader.read<std::uint32_t>();
@@ -710,6 +711,11 @@ namespace zonetool::xfile
 			{
 				reader.skip(sizeof(std::uint32_t));
 				reader.skip(reader.read<std::uint32_t>());
+			}
+
+			if (magic == "TAFA")
+			{
+				reader.skip(0x124); // signature (t10 sub_29D4B20)
 			}
 
 			return data.substr(0, data.size() - reader.remaining());

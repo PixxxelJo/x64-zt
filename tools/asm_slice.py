@@ -24,6 +24,7 @@ DUMPS = {
 	"s4_1.10": "s4/1.10",
 	"t7": "t7/ship",
 	"t9": "t9/ship",
+	"t10_s6": "t10/s6",
 }
 FUNC_LINE = re.compile(r"^(\d+):; FUNC ([0-9a-fA-F]+) ([0-9a-fA-F]+) (.*)$")
 IMAGE_BASE = 0x140000000

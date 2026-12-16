@@ -17,6 +17,7 @@ namespace game
 		t9,
 		iw9,
 		jup,
+		t10,
 		count,
 	};
 

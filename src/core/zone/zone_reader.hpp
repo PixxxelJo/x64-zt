@@ -71,6 +71,8 @@ namespace zonetool
 
 		std::uint8_t current_stream() const;
 		std::size_t remaining() const;
+		std::uint8_t current_block_index() const;
+		std::size_t block_position(std::uint8_t block) const;
 
 		void read_raw(void* destination, std::size_t size);
 		void* read_bytes(std::size_t size);

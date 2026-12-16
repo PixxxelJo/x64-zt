@@ -382,7 +382,7 @@ Address forms of the dumps:
 
 | Dumps | Addresses |
 |---|---|
-| `h1` (1.15), `iw8`, `iw9`, `s4`, `s4_1.10` | RVAs (image base 0). `asm_slice.py` accepts an RVA or a `0x140...` address |
+| `h1` (1.15), `iw8`, `iw9`, `s4`, `s4_1.10`, `t10_s6` | RVAs (image base 0). `asm_slice.py` accepts an RVA or a `0x140...` address |
 | `h1_1.4`, `h2`, `iw6`, `iw7`, `s1`, `s2`, `t7` | Full addresses with image base `0x140000000` |
 | `t9` | Full addresses with image base `0x7ff6d7c90000`. Always give a full address, never an RVA |
 

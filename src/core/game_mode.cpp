@@ -24,6 +24,7 @@ namespace game
 				{t9, "t9"},
 				{iw9, "iw9"},
 				{jup, "jup"},
+				{t10, "t10"},
 			};
 
 			return game_mode_map;

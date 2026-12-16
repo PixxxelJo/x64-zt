@@ -210,6 +210,16 @@ namespace zonetool
 		return this->current_block_;
 	}
 
+	std::uint8_t zone_reader::current_block_index() const
+	{
+		return this->current_block_;
+	}
+
+	std::size_t zone_reader::block_position(const std::uint8_t block) const
+	{
+		return this->blocks_[block].position;
+	}
+
 	std::size_t zone_reader::remaining() const
 	{
 		return this->data_.size() - this->data_position_;
@@ -237,8 +247,13 @@ namespace zonetool
 				return this->allocate_bytes(size);
 			}
 
-			throw std::runtime_error(std::format("block {} overflows at 0x{:X} + 0x{:X} (size 0x{:X})",
-				this->current_block_, block.position, size, block.size));
+			std::string usage; // TEMPDEBUG
+			for (std::size_t i = 0; i < this->blocks_.size(); i++) // TEMPDEBUG
+			{
+				usage += std::format(" [{}] 0x{:X}/0x{:X}", i, this->blocks_[i].position, this->blocks_[i].size); // TEMPDEBUG
+			}
+			throw std::runtime_error(std::format("block {} overflows at 0x{:X} + 0x{:X} (size 0x{:X}){}",
+				this->current_block_, block.position, size, block.size, usage));
 		}
 
 		const auto destination = block.memory + block.position;

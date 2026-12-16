@@ -48,7 +48,7 @@ namespace zonetool
 		template <typename T>
 		T* get_zone_pointer(const std::uint8_t stream, const std::size_t ptr)
 		{
-			if (this->mode == game::iw7 || this->mode == game::s2 || this->mode == game::iw8 || this->mode == game::s4 || this->mode == game::iw9 || this->mode == game::jup)
+			if (this->mode == game::iw7 || this->mode == game::s2 || this->mode == game::iw8 || this->mode == game::s4 || this->mode == game::iw9 || this->mode == game::jup || this->mode == game::t10)
 			{
 				return reinterpret_cast<T*>(create_data_ptr(0x0, stream, 0x0) | ((ptr + 1) & 0x0FFFFFFFFFFFFFF));
 			}
@@ -162,6 +162,7 @@ namespace zonetool
 		char* write_str(const char* _str);
 		char* write_str(const std::string& _str);
 		char* write_str_raw(const std::string& _str);
+		void write_raw(const void* data, std::size_t size);
 
 		template <typename T>
 		T* write(T* data, const std::size_t count = 1)
