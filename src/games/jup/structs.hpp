@@ -993,7 +993,9 @@ namespace zonetool::jup
 		PhysicsVFXEventAsset** vfxEventAssets2;
 		int effectCount;
 		PhysicsAssetEffect* effects;
-		char unknown70[0x18];
+		char unknown70[0xC];
+		unsigned char unknown7C;
+		char unknown7D[0xB];
 	}; assert_sizeof(PhysicsAsset, 0x88);
 	assert_offsetof(PhysicsAsset, numRigidBodies, 0x1C);
 	assert_offsetof(PhysicsAsset, simulationCategories, 0x28);
@@ -1056,7 +1058,8 @@ namespace zonetool::jup
 		char* havokData;
 		char unknown18[0x10];
 		MaterialSfxTable* materialSfxTable;
-		char unknown30[0x28];
+		char unknown30[0x18];
+		float unknown48[4];
 	}; assert_sizeof(PhysicsFXShape, 0x58);
 
 	union XAnimIndices
@@ -1303,6 +1306,7 @@ namespace zonetool::jup
 
 	enum XPakFileType : unsigned int
 	{
+		XPAK_FILE_CACHE = 0x1,
 		XPAK_FILE_LOCAL = 0x2,
 		XPAK_FILE_CDN = 0x4,
 	};
@@ -1613,7 +1617,8 @@ namespace zonetool::jup
 	{
 		XHash name;
 		XSurface* surfs;
-		char unknown10[0x10];
+		std::uint64_t streamKey;
+		char unknown18[0x8];
 		XSurfaceShared* shared;
 		unsigned short numsurfs;
 		char unknown2A[2];
@@ -2929,6 +2934,13 @@ namespace zonetool::jup
 		char* probes;
 		GfxReflectionProbeBucket* buckets;
 	}; assert_sizeof(GfxTransientReflectionProbes, 0x20);
+
+	struct GfxDecalVolume
+	{
+		vec3_t origin;
+		char unknownC[0xC];
+		char unknown18[0x18];
+	}; assert_sizeof(GfxDecalVolume, 0x30);
 
 	struct GfxTransientDecalVolumes
 	{
@@ -4866,6 +4878,13 @@ namespace zonetool::jup
 		float translationLimit;
 		GfxLightDef* def;
 	}; assert_sizeof(ComPrimaryLight, 0xC8);
+
+	struct PrimaryLightSet
+	{
+		std::uint64_t unknown0;
+		std::uint64_t lightCount;
+		std::uint64_t lights;
+	}; assert_sizeof(PrimaryLightSet, 0x18);
 	assert_offsetof(ComPrimaryLight, intensity, 0x18);
 	assert_offsetof(ComPrimaryLight, origin, 0x40);
 	assert_offsetof(ComPrimaryLight, cosHalfFovInner, 0x6C);
@@ -12969,6 +12988,7 @@ namespace zonetool::jup
 		float packedAdjacentNormal;
 		unsigned short packedOpenAngle;
 		unsigned char flags;
+		unsigned char unknown7;
 	}; assert_sizeof(FlaggedEdgeMetadata, 0x8);
 
 	struct PMROctreeNode
@@ -17793,6 +17813,34 @@ namespace zonetool::jup
 		bool loaded;
 		const char** strings;
 	}; assert_sizeof(ScriptStringList, 0x10);
+
+	enum script_string_cipher_type : std::uint8_t
+	{
+		SCRIPT_STRING_CIPHER_ADD,
+		SCRIPT_STRING_CIPHER_SUB,
+		SCRIPT_STRING_CIPHER_MUL,
+		SCRIPT_STRING_CIPHER_ROTATE,
+	};
+
+	struct script_string_cipher
+	{
+		script_string_cipher_type type;
+		std::uint16_t start;
+		std::uint32_t key;
+		const char* rotations;
+	};
+
+	struct script_string_cipher_set
+	{
+		std::uint8_t id;
+		script_string_cipher ciphers[64];
+	};
+
+	struct script_string_splitmix_cipher
+	{
+		std::uint8_t id;
+		std::uint64_t seed;
+	};
 
 	struct AIInteraction;
 

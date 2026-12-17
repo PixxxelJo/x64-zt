@@ -98,26 +98,26 @@ namespace zonetool::t10
 			walk.pop_stream();
 
 			walk_block(walk, XFILE_BLOCK_UNKNOWN_5, smodels.clutterCollections, smodels.clutterCollectionCount * 0xC, 3);
-			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_5, smodels.collections, smodels.collectionCount * 0x14, 3);
+			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_5, smodels.collections, smodels.collectionCount, 3);
 			walk_block(walk, XFILE_BLOCK_UNKNOWN_3, smodels.instanceFlags, smodels.instanceCount, 0);
 			walk_block(walk, XFILE_BLOCK_UNKNOWN_3, smodels.collectionBounds, smodels.collectionCount * 0x18, 3);
 			walk_block_assets(walk, XFILE_BLOCK_UNKNOWN_3, ASSET_TYPE_MATERIAL, smodels.materials, smodels.materialCount);
-			walk_block(walk, XFILE_BLOCK_UNKNOWN_4, smodels.unknownC8, smodels.instanceCount * 0xC, 3);
+			walk_block(walk, XFILE_BLOCK_UNKNOWN_4, smodels.modelStaticIndirection, smodels.instanceCount, 3);
 			walk_block(walk, XFILE_BLOCK_UNKNOWN_4, smodels.smodelInstanceData, smodels.instanceCount * 0x18, 15);
 			walk_block(walk, XFILE_BLOCK_UNKNOWN_4, smodels.unknownE8, smodels.unknown18Count * 0xA, 3);
 			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_4, smodels.smodelSurfData, smodels.surfaceCount * 0x20, 15);
 			walk_block(walk, XFILE_BLOCK_UNKNOWN_4, smodels.unknown108, smodels.clutterCollectionCount * 8, 3);
-			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_5, smodels.unknown128, smodels.modelCount * 0x94, 3);
+			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_5, smodels.smodelExpansionData, smodels.modelCount, 3);
 			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_5, smodels.unknown54F0, smodels.unknown34Count * 0xA8, 3);
 			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_5, smodels.unknown5500, smodels.unknown38Count, 3);
-			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_5, smodels.unknown138, smodels.surfaceCount * 8, 3);
+			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_5, smodels.smodelSurfMatIndirection, smodels.surfaceCount, 3);
 			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_5, smodels.unknown148, smodels.unknown20Size, 3);
-			walk_block(walk, XFILE_BLOCK_UNKNOWN_4, smodels.unknown160, smodels.surfaceCount, 3);
+			walk_block(walk, XFILE_BLOCK_UNKNOWN_4, smodels.smodelSurfUGBIndirection, smodels.surfaceCount, 3);
 			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_4, smodels.palettes, 0x5310, 3);
-			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_4, smodels.unknown5490, smodels.unknown24Count * 0x14, 3);
-			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_4, smodels.unknown54A0, smodels.unknown28Count * 0x14, 3);
-			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_4, smodels.unknown54B0, smodels.unknown2CCount * 0x58, 3);
-			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_5, smodels.unknown54C0, smodels.unknown24Count * 0x18, 3);
+			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_4, smodels.unknown5490, smodels.runtimeQueue0Count * 0x14, 3);
+			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_4, smodels.unknown54A0, smodels.runtimeQueue1Count * 0x14, 3);
+			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_4, smodels.unknown54B0, smodels.runtimeQueue2Count * 0x58, 3);
+			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_5, smodels.unknown54C0, smodels.runtimeQueue0Count * 0x18, 3);
 			walk_block(walk, XFILE_BLOCK_UNKNOWN_3, smodels.unknown54D0, smodels.unknown3CCount * 0xC, 3);
 			walk_block_keyed(walk, XFILE_BLOCK_UNKNOWN_4, smodels.unknown54E0, smodels.unknown54D8Count * 0x60, 3);
 
@@ -230,7 +230,7 @@ namespace zonetool::t10
 			{
 				for (auto i = 0u; i < probes.volumeCount; i++)
 				{
-					walk.array(volumes[i].data, volumes[i].count, 1);
+					walk.array(volumes[i].probes, volumes[i].count, 1);
 				}
 			}
 

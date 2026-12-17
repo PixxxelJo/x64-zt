@@ -145,6 +145,9 @@ games = {
 			gsc_tool.import_engine("iw8")
 			gsc_tool.import_engine("iw9")
 		end,
+		jup_t10 = function()
+			gsc_tool.import_engine("iw9")
+		end,
 	},
 }
 
