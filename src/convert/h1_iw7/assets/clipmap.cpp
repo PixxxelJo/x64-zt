@@ -216,6 +216,7 @@ namespace zonetool::h1
 				}
 
 				std::vector<std::string> g_scriptable_anims;
+				std::vector<scriptable_flicker> g_scriptable_flickers;
 
 				std::string find_scriptable_idle_anim(const ScriptableDef* def)
 				{
@@ -243,6 +244,77 @@ namespace zonetool::h1
 					return {};
 				}
 
+				bool find_scriptable_flicker(const ScriptableDef* def, const XModel* base_model, scriptable_flicker& out)
+				{
+					if (!def || !def->name || !def->parts || !base_model || !base_model->name)
+					{
+						return false;
+					}
+					for (unsigned char p = 0; p < def->partCount; p++)
+					{
+						const auto& part = def->parts[p];
+						if (!part.states || part.stateCount < 2)
+						{
+							continue;
+						}
+						std::string alt_model;
+						bool has_timed_cycle = false;
+						float on_min = 0.0f, on_max = 0.0f;
+						float off_min = 0.0f, off_max = 0.0f;
+						for (unsigned char s = 0; s < part.stateCount; s++)
+						{
+							const auto& st = part.states[s];
+							std::string st_model;
+							float dmin = 0.0f, dmax = 0.0f;
+							bool has_sc = false;
+							for (unsigned char e = 0; e < st.onEnterEventCount; e++)
+							{
+								const auto& ev = st.onEnterEvents[e];
+								if (ev.type == SCRIPTABLE_EVENT_MODEL && ev.data.setModel.model && ev.data.setModel.model->name)
+								{
+									st_model = ev.data.setModel.model->name;
+								}
+								else if (ev.type == SCRIPTABLE_EVENT_STATECHANGE)
+								{
+									has_sc = true;
+									dmin = std::max(0.05f, static_cast<float>(ev.data.stateChange.delayMin) / 1000.0f);
+									dmax = std::max(dmin, static_cast<float>(ev.data.stateChange.delayMax) / 1000.0f);
+								}
+							}
+							if (!st_model.empty() && st_model != base_model->name)
+							{
+								alt_model = st_model;
+								if (has_sc)
+								{
+									off_min = dmin;
+									off_max = dmax;
+								}
+							}
+							else if (has_sc && on_max == 0.0f)
+							{
+								on_min = dmin;
+								on_max = dmax;
+							}
+							if (has_sc)
+							{
+								has_timed_cycle = true;
+							}
+						}
+						if (has_timed_cycle && !alt_model.empty())
+						{
+							out.targetname = std::string("zt_flicker_") + def->name;
+							out.model_on = base_model->name;
+							out.model_off = alt_model;
+							out.delay_on_min = on_min > 0.0f ? on_min : 0.4f;
+							out.delay_on_max = on_max >= out.delay_on_min ? on_max : std::max(out.delay_on_min, 2.5f);
+							out.delay_off_min = off_min > 0.0f ? off_min : 0.05f;
+							out.delay_off_max = off_max >= out.delay_off_min ? off_max : std::max(out.delay_off_min, 0.25f);
+							return true;
+						}
+					}
+					return false;
+				}
+
 				std::string append_scriptable_models(const clipMap_t* clipmap)
 				{
 					std::string result;
@@ -264,6 +336,13 @@ namespace zonetool::h1
 						particle_system::require_model(model->name);
 
 						const auto anim = find_scriptable_idle_anim(inst.def);
+						scriptable_flicker flicker{};
+						const bool is_flicker = anim.empty() && find_scriptable_flicker(inst.def, model, flicker);
+						if (is_flicker)
+						{
+							particle_system::require_model(flicker.model_off.c_str());
+						}
+
 						result.append("{\n");
 						result.append("\"classname\" \"script_model\"\n");
 						result.append(std::format("\"model\" \"{}\"\n", model->name));
@@ -277,12 +356,20 @@ namespace zonetool::h1
 								g_scriptable_anims.push_back(anim);
 							}
 						}
+						else if (is_flicker)
+						{
+							result.append(std::format("\"targetname\" \"{}\"\n", flicker.targetname));
+							if (std::ranges::none_of(g_scriptable_flickers, [&](const auto& f) { return f.targetname == flicker.targetname; }))
+							{
+								g_scriptable_flickers.push_back(flicker);
+							}
+						}
 						result.append("}\n");
 						converted++;
 					}
 
-					ZONETOOL_INFO("mapents: converted %u/%u scriptable instances to script_model (%zu anims)",
-						converted, sm.instanceCount, g_scriptable_anims.size());
+					ZONETOOL_INFO("mapents: converted %u/%u scriptable instances to script_model (%zu anims, %zu flickers)",
+						converted, sm.instanceCount, g_scriptable_anims.size(), g_scriptable_flickers.size());
 					return result;
 				}
 
@@ -807,9 +894,15 @@ namespace zonetool::h1
 				return g_scriptable_anims;
 			}
 
+			const std::vector<scriptable_flicker>& scriptable_flickers()
+			{
+				return g_scriptable_flickers;
+			}
+
 			void clear_scriptable_anims()
 			{
 				g_scriptable_anims.clear();
+				g_scriptable_flickers.clear();
 			}
 		}
 	}

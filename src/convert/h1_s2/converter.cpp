@@ -163,8 +163,12 @@ namespace zonetool::convert::h1_s2
 			return static_cast<S*>(header);
 		}
 
+		std::mutex dump_mutex;
+
 		void dump_asset(const std::int32_t type, void* header)
 		{
+			std::lock_guard lock(dump_mutex);
+
 			switch (type)
 			{
 			case source::ASSET_TYPE_IMAGE:

@@ -93,9 +93,24 @@ namespace zonetool::s1
 
 				static const std::regex ent_array_re(R"re(getentarray\(\s*"([^"]+)"\s*,\s*"targetname"\s*\))re");
 				static const std::regex default_anim_re(R"re(=\s*"([^"]+)"\s*;\s*(?:\r?\n\s*)+if\s*\(\s*isdefined\(\s*[\w\.]+\.script_parameters\s*\)\s*\))re");
+				static const std::regex thread_call_re(R"re(thread\s+([A-Za-z_]\w*)\s*\()re");
+				static const std::regex playfxontag_re(R"re(playfxontag\s*\(\s*(?:[\w\\]+::)?getfx\s*\(\s*"([^"]+)"\s*\)\s*,\s*[\w\.]+\s*,\s*"([^"]+)"\s*\))re", std::regex_constants::icase);
 
 				std::string body;
 				std::unordered_set<std::string> seen;
+
+				const auto find_func_body = [&](const std::string& fn_name) -> std::string
+				{
+					const std::regex fn_re(std::string(R"re((?:^|\n))re") + fn_name + R"re(\s*\([^)]*\)\s*\r?\n\{)re");
+					std::smatch m;
+					if (!std::regex_search(source, m, fn_re))
+					{
+						return {};
+					}
+					const auto start = static_cast<std::size_t>(m.position() + m.length());
+					const auto end = source.find("\n}", start);
+					return end == std::string::npos ? std::string{} : source.substr(start, end - start);
+				};
 
 				std::size_t pos = 0;
 				while ((pos = source.find("\n{", pos)) != std::string::npos)
@@ -119,6 +134,31 @@ namespace zonetool::s1
 						default_anim = m[1].str();
 					}
 
+					std::vector<std::pair<std::string, std::string>> tag_fxs;
+					auto collect_fxs = [&](const std::string& text)
+					{
+						for (std::sregex_iterator it(text.begin(), text.end(), playfxontag_re), end; it != end; ++it)
+						{
+							const std::pair<std::string, std::string> entry{(*it)[1].str(), (*it)[2].str()};
+							if (std::ranges::find(tag_fxs, entry) == tag_fxs.end())
+							{
+								tag_fxs.push_back(entry);
+							}
+						}
+					};
+					collect_fxs(fn_body);
+					if (tag_fxs.empty())
+					{
+						for (std::sregex_iterator it(fn_body.begin(), fn_body.end(), thread_call_re), end; it != end; ++it)
+						{
+							const auto helper = find_func_body((*it)[1].str());
+							if (!helper.empty() && helper.find("scriptmodelplayanim") != std::string::npos)
+							{
+								collect_fxs(helper);
+							}
+						}
+					}
+
 					for (std::sregex_iterator it(fn_body.begin(), fn_body.end(), ent_array_re), end; it != end; ++it)
 					{
 						const auto targetname = (*it)[1].str();
@@ -133,9 +173,16 @@ namespace zonetool::s1
 							"        if ( isdefined( ent.script_parameters ) )\n"
 							"            anim_name = ent.script_parameters;\n"
 							"        if ( anim_name != \"\" )\n"
-							"            ent scriptmodelplayanim( anim_name );\n"
-							"    }}\n",
+							"            ent scriptmodelplayanim( anim_name );\n",
 							targetname, default_anim);
+						for (const auto& [fx_name, tag_name] : tag_fxs)
+						{
+							body += std::format(
+								"        if ( isdefined( level._effect ) && isdefined( level._effect[\"{}\"] ) )\n"
+								"            playfxontag( level._effect[\"{}\"], ent, \"{}\" );\n",
+								fx_name, fx_name, tag_name);
+						}
+						body += "    }\n";
 					}
 				}
 

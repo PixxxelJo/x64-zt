@@ -4069,6 +4069,13 @@ namespace zonetool::s2
 		Spline* spline;
 	};
 
+	enum ScriptableLightSettingsFlags : unsigned char
+	{
+		SCRIPTABLE_LIGHT_SETTINGS_USE_COLOR = 0x1,
+		SCRIPTABLE_LIGHT_SETTINGS_PART_TIME = 0x2,
+		SCRIPTABLE_LIGHT_SETTINGS_ALL_TARGETS = 0x4,
+	};
+
 	struct ScriptableEventLightSettingsDef
 	{
 		float color[4];
@@ -4368,7 +4375,8 @@ namespace zonetool::s2
 	struct cbrush_t
 	{
 		cbrushside_t* sides;
-		unsigned int numsides;
+		unsigned short numsides;
+		unsigned short glassPieceIndex;
 		short axialMaterialNum[2][3];
 	};
 	assert_sizeof(cbrush_t, 24);

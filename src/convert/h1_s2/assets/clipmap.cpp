@@ -177,6 +177,7 @@ namespace zonetool::h1::converter::s2::clipmap
 				const auto& brush = data.brushes[i];
 				brushes[i].sides = brush.numsides ? retype<zonetool::s2::cbrushside_t>(brush.sides) : nullptr;
 				brushes[i].numsides = brush.numsides;
+				brushes[i].glassPieceIndex = brush.glassPieceIndex;
 				std::memcpy(brushes[i].axialMaterialNum, brush.axialMaterialNum, sizeof(brush.axialMaterialNum));
 				contents[i] = static_cast<std::uint32_t>(data.brushContents[i]);
 			}

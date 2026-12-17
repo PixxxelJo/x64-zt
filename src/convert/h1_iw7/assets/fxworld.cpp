@@ -41,7 +41,7 @@ namespace zonetool::h1
 				COPY_VALUE(glassSys.defCount);
 				COPY_VALUE(glassSys.pieceLimit);
 				COPY_VALUE(glassSys.pieceWordCount);
-				COPY_VALUE(glassSys.cellCount);
+				new_asset->glassSys.cellCount = asset->glassSys.cellCount > 0 ? 2u : 0u;
 				COPY_VALUE(glassSys.activePieceCount);
 				COPY_VALUE(glassSys.firstFreePiece);
 				COPY_VALUE(glassSys.geoDataLimit);
@@ -81,8 +81,8 @@ namespace zonetool::h1
 					COPY_SOUND(glassSys.defs[i].destroyedSound);
 					COPY_SOUND(glassSys.defs[i].destroyedQuietSound);
 
-					new_asset->glassSys.defs[i].highMipRadiusInvSq = asset->glassSys.defs[i].invHighMipRadius; // recalc?
-					new_asset->glassSys.defs[i].shatteredHighMipRadiusInvSq = asset->glassSys.defs[i].shatteredInvHighMipRadius; // recalc?
+					new_asset->glassSys.defs[i].highMipRadiusInvSq = asset->glassSys.defs[i].invHighMipRadius;
+					new_asset->glassSys.defs[i].shatteredHighMipRadiusInvSq = asset->glassSys.defs[i].shatteredInvHighMipRadius;
 					COPY_VALUE(glassSys.defs[i].numCrackRings);
 					COPY_VALUE(glassSys.defs[i].isOpaque);
 				}

@@ -3,6 +3,7 @@
 #include "../include.hpp"
 #include "scriptable.hpp"
 #include "common/stock_zone.hpp"
+#include "comworld.hpp"
 #include "sound.hpp"
 #include "xanim.hpp"
 
@@ -43,6 +44,89 @@ namespace zonetool::h1::converter::s2::scriptable
 			{
 				ZONETOOL_WARNING("xanim \"%s\" not found in the loaded h1 zones", name);
 			}
+		}
+
+		float srgb_from_linear(const float value)
+		{
+			return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
+		}
+
+		std::vector<float> target_light_intensities(const ScriptableDef* asset, const unsigned char const_index, const bool all_targets)
+		{
+			std::vector<float> intensities;
+			const auto map_name = std::format("maps/mp/{}.d3dbsp", filesystem::get_fastfile());
+			const auto* clip_map = db_find_x_asset_header_safe(ASSET_TYPE_CLIPMAP, map_name).clipMap;
+			const auto* com_world = db_find_x_asset_header_safe(ASSET_TYPE_COMWORLD, map_name).comWorld;
+			if (!clip_map || !com_world)
+			{
+				return intensities;
+			}
+
+			const auto add_light = [&](const unsigned int index)
+			{
+				if (index && index < com_world->primaryLightCount)
+				{
+					intensities.emplace_back(comworld::light_intensity(com_world->primaryLights[index]));
+				}
+			};
+
+			const auto& map_ents = clip_map->scriptableMapEnts;
+			for (auto i = 0u; map_ents.instances && i < map_ents.instanceCount; i++)
+			{
+				const auto& instance = map_ents.instances[i];
+				if (!instance.def || std::strcmp(instance.def->name, asset->name))
+				{
+					continue;
+				}
+
+				if (all_targets)
+				{
+					for (auto t = 0; instance.targetData && t < instance.targetCount; t++)
+					{
+						add_light(instance.targetData[t].lightIndex);
+					}
+				}
+				else if (instance.eventConstantsBuf && const_index + sizeof(unsigned int) <= asset->eventConstantsSize)
+				{
+					unsigned int index{};
+					std::memcpy(&index, instance.eventConstantsBuf + const_index, sizeof(index));
+					add_light(index);
+				}
+			}
+
+			return intensities;
+		}
+
+		void convert_light_color(const ScriptableDef* asset, const ScriptableEventLightSettingsDef& light, zonetool::s2::ScriptableEventLightSettingsDef& new_light)
+		{
+			const auto all_targets = (new_light.flags & zonetool::s2::SCRIPTABLE_LIGHT_SETTINGS_ALL_TARGETS) != 0;
+			const auto intensities = target_light_intensities(asset, light.lightIndexConstIndex, all_targets);
+			if (intensities.empty())
+			{
+				ZONETOOL_WARNING("scriptable \"%s\": light color event has no target light", asset->name);
+				return;
+			}
+
+			const auto [min_intensity, max_intensity] = std::minmax_element(intensities.begin(), intensities.end());
+			if (*max_intensity > *min_intensity * 1.01f)
+			{
+				ZONETOOL_WARNING("scriptable \"%s\": light color event targets lights of different intensity", asset->name);
+			}
+
+			auto intensity = 0.0f;
+			for (const auto value : intensities)
+			{
+				intensity += value / static_cast<float>(intensities.size());
+			}
+
+			const auto max_color = std::max({light.color[0], light.color[1], light.color[2]}) / 255.0f;
+			for (auto i = 0; i < 3; i++)
+			{
+				new_light.color[i] = max_color > 0.0f ? srgb_from_linear(light.color[i] / 255.0f / max_color) : 0.0f;
+			}
+
+			new_light.intensityScaleMin = light.intensityScaleMin * max_color / intensity;
+			new_light.intensityScaleMax = light.intensityScaleMax * max_color / intensity;
 		}
 
 		bool convert_event(def_context& ctx, const ScriptableEventDef& event, zonetool::s2::ScriptableEventDef& new_event, stream_allocator& streams)
@@ -136,6 +220,10 @@ namespace zonetool::h1::converter::s2::scriptable
 				new_data.lightSettings.transitionTimeMin = data.lightSettings.transitionTimeMin;
 				new_data.lightSettings.transitionTimeMax = data.lightSettings.transitionTimeMax;
 				new_data.lightSettings.noteworthy = data.lightSettings.noteworthy;
+				if (new_data.lightSettings.flags & zonetool::s2::SCRIPTABLE_LIGHT_SETTINGS_USE_COLOR)
+				{
+					convert_light_color(ctx.asset, data.lightSettings, new_data.lightSettings);
+				}
 				return true;
 			case SCRIPTABLE_EVENT_SUNLIGHTSETTINGS:
 				new_event.type = zonetool::s2::SCRIPTABLE_EVENT_SUNLIGHTSETTINGS;

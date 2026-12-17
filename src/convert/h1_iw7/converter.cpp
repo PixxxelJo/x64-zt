@@ -1038,17 +1038,54 @@ namespace zonetool::convert::h1_iw7
 							mdl_names.insert(name);
 						}
 					}
-					g_script_models = mdl_names;
-					if (!mdl_names.empty())
+					for (const auto& fl : target::clip_map::scriptable_flickers())
 					{
-						ordered_json ncs_mdl;
-						ncs_mdl["stringType"] = 0;
-						ncs_mdl["sourceType"] = 0;
-						ncs_mdl["stringList"] = std::vector<std::string>(mdl_names.begin(), mdl_names.end());
-						utils::io::write_file(filesystem::get_dump_path() + "netconststrings\\ncs_mdl_level.json", ncs_mdl.dump(4), false);
+						if (!fl.model_on.empty() && utils::io::file_exists(filesystem::get_dump_path() + "xmodel\\" + fl.model_on + ".xmb"))
+						{
+							mdl_names.insert(fl.model_on);
+						}
+						if (!fl.model_off.empty() && utils::io::file_exists(filesystem::get_dump_path() + "xmodel\\" + fl.model_off + ".xmb"))
+						{
+							mdl_names.insert(fl.model_off);
+						}
+					}
+					g_script_models = mdl_names;
+
+					std::vector<std::pair<std::string, std::string>> struct_fx_targets;
+					{
+						const std::regex struct_fx_re(
+							R"re(getstructarray\s*\(\s*"([^"]+)"\s*,\s*"targetname"\s*\)[\s\S]{0,240}?playfx\s*\(\s*(?:[\w\\]+::)?getfx\s*\(\s*"([^"]+)"\s*\))re",
+							std::regex_constants::icase);
+						for (std::sregex_iterator it(fx_gsc.begin(), fx_gsc.end(), struct_fx_re), end; it != end; ++it)
+						{
+							struct_fx_targets.emplace_back((*it)[1].str(), (*it)[2].str());
+						}
+					}
+
+					std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> target_tag_fxs;
+					{
+						const auto& map_gsc = g_level_scripts[std::format("maps/mp/{}.gsc", map)];
+						const std::regex block_re(R"re(getentarray\s*\(\s*"([^"]+)"\s*,\s*"targetname"\s*\)\s*\)\s*\{([^}]*)\})re", std::regex_constants::icase);
+						const std::regex tag_fx_re(R"re(playfxontag\s*\(\s*(?:level\._effect\s*\[\s*"([^"]+)"\s*\]|(?:[\w\\]+::)?getfx\s*\(\s*"([^"]+)"\s*\))\s*,\s*[\w\.]+\s*,\s*"([^"]+)"\s*\))re", std::regex_constants::icase);
+						for (std::sregex_iterator it(map_gsc.begin(), map_gsc.end(), block_re), end; it != end; ++it)
+						{
+							const auto tname = (*it)[1].str();
+							const auto blk = (*it)[2].str();
+							for (std::sregex_iterator fit(blk.begin(), blk.end(), tag_fx_re), fend; fit != fend; ++fit)
+							{
+								const auto fx = (*fit)[1].matched ? (*fit)[1].str() : (*fit)[2].str();
+								const std::pair<std::string, std::string> entry{fx, (*fit)[3].str()};
+								auto& vec = target_tag_fxs[tname];
+								if (std::ranges::find(vec, entry) == vec.end())
+								{
+									vec.push_back(entry);
+								}
+							}
+						}
 					}
 
 					std::set<std::string> param_anim_targets;
+					std::vector<std::pair<std::string, std::string>> struct_fx_spawns;
 					bool has_roofvent = false;
 					const std::regex kv_re(R"re((?:^|\n)(?:"([^"]+)"|(\d+))\s+"([^"]*)")re");
 					std::size_t pos = 0;
@@ -1062,7 +1099,7 @@ namespace zonetool::convert::h1_iw7
 						const auto block = ents_text.substr(pos + 1, end_pos - pos - 1);
 						pos = end_pos + 1;
 
-						std::string classname, targetname, model_name, script_params;
+						std::string classname, targetname, model_name, script_params, origin;
 						for (std::sregex_iterator it(block.begin(), block.end(), kv_re), end; it != end; ++it)
 						{
 							const auto k = (*it)[1].matched ? (*it)[1].str() : (*it)[2].str();
@@ -1070,7 +1107,24 @@ namespace zonetool::convert::h1_iw7
 							if (k == "157" || k == "classname") classname = v;
 							else if (k == "822" || k == "targetname") targetname = v;
 							else if (k == "497" || k == "model") model_name = v;
+							else if (k == "543" || k == "origin") origin = v;
 							else if (k == "61049" || k == "script_parameters") script_params = v;
+						}
+						if (classname == "script_struct" && !targetname.empty() && !origin.empty())
+						{
+							for (const auto& [st_tname, st_fx] : struct_fx_targets)
+							{
+								if (st_tname == targetname)
+								{
+									std::istringstream iss(origin);
+									double ox = 0.0, oy = 0.0, oz = 0.0;
+									if (iss >> ox >> oy >> oz)
+									{
+										struct_fx_spawns.emplace_back(st_fx, std::format("({}, {}, {})", ox, oy, oz));
+									}
+								}
+							}
+							continue;
 						}
 						if (classname != "script_model")
 						{
@@ -1092,9 +1146,19 @@ namespace zonetool::convert::h1_iw7
 							"\n    foreach ( ent in getentarray( \"{}\", \"targetname\" ) )\n"
 							"    {{\n"
 							"        if ( isdefined( ent.script_parameters ) )\n"
-							"            ent scriptmodelplayanim( ent.script_parameters );\n"
-							"    }}",
+							"            ent scriptmodelplayanim( ent.script_parameters );\n",
 							tname);
+						if (const auto fit = target_tag_fxs.find(tname); fit != target_tag_fxs.end())
+						{
+							for (const auto& [fx_name, tag_name] : fit->second)
+							{
+								anim_body += std::format(
+									"        if ( isdefined( level._effect ) && isdefined( level._effect[\"{}\"] ) )\n"
+									"            playfxontag( level._effect[\"{}\"], ent, \"{}\" );\n",
+									fx_name, fx_name, tag_name);
+							}
+						}
+						anim_body += "    }";
 					}
 					if (has_roofvent && add_precache_anim("roofvent_rotate"))
 					{
@@ -1105,11 +1169,53 @@ namespace zonetool::convert::h1_iw7
 							"            ent scriptmodelplayanim( \"roofvent_rotate\" );\n"
 							"    }";
 					}
+					for (const auto& [st_fx, st_origin] : struct_fx_spawns)
+					{
+						anim_body += std::format(
+							"\n    if ( isdefined( level._effect ) && isdefined( level._effect[\"{}\"] ) )\n"
+							"        playfx( level._effect[\"{}\"], {} );",
+							st_fx, st_fx, st_origin);
+					}
+					for (const auto& fl : target::clip_map::scriptable_flickers())
+					{
+						anim_body += std::format(
+							"\n    foreach ( ent in getentarray( \"{}\", \"targetname\" ) )\n"
+							"        ent thread zt_flicker_model( \"{}\", \"{}\", {}, {}, {}, {} );",
+							fl.targetname, fl.model_on, fl.model_off,
+							fl.delay_on_min, fl.delay_on_max, fl.delay_off_min, fl.delay_off_max);
+					}
 				}
 			}
 
-			const auto anim_func = anim_body.empty() ? std::string{} : std::format("\nzt_play_animated_models()\n{{\n    wait( 0.05 );{}\n}}\n", anim_body);
+			std::string anim_func;
+			if (!anim_body.empty())
+			{
+				anim_func = std::format("\nzt_play_animated_models()\n{{\n    wait( 0.05 );{}\n}}\n", anim_body);
+				if (!target::clip_map::scriptable_flickers().empty())
+				{
+					anim_func += R"(
+zt_flicker_model( model_on, model_off, on_min, on_max, off_min, off_max )
+{
+    for ( ;; )
+    {
+        wait( randomfloatrange( on_min, on_max ) );
+        self setmodel( model_off );
+        wait( randomfloatrange( off_min, off_max ) );
+        self setmodel( model_on );
+    }
+}
+)";
+				}
+			}
 			level::dump_net_const_strings(dumped_anims);
+			if (!g_script_models.empty())
+			{
+				ordered_json ncs_mdl;
+				ncs_mdl["stringType"] = 0;
+				ncs_mdl["sourceType"] = 0;
+				ncs_mdl["stringList"] = std::vector<std::string>(g_script_models.begin(), g_script_models.end());
+				utils::io::write_file(filesystem::get_dump_path() + "netconststrings\\ncs_mdl_level.json", ncs_mdl.dump(4), false);
+			}
 			g_script_anims = dumped_anims;
 
 			std::vector<map_loop_sound> loop_sounds;

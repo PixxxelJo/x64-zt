@@ -33,8 +33,7 @@ namespace zonetool::h1::converter::s2::comworld
 				return;
 			}
 
-			const auto max_color = std::max({light.color[0], light.color[1], light.color[2]});
-			new_light.intensity = max_color > 0.0f ? max_color : 1.0f;
+			new_light.intensity = light_intensity(light);
 
 			new_light.canUseShadowMap = light.type == GFX_LIGHT_TYPE_SPOT || light.type == GFX_LIGHT_TYPE_OMNI ? 1 : light.canUseShadowMap;
 			new_light.exponent = light.exponent;
@@ -97,6 +96,12 @@ namespace zonetool::h1::converter::s2::comworld
 	const ComWorld* source_world()
 	{
 		return pending_world;
+	}
+
+	float light_intensity(const ComPrimaryLight& light)
+	{
+		const auto max_color = std::max({light.color[0], light.color[1], light.color[2]});
+		return max_color > 0.0f ? max_color : 1.0f;
 	}
 
 	std::vector<std::uint16_t> env_light_indices(const ComWorld& com_world, const ComPrimaryLightEnv& env)

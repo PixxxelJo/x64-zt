@@ -615,8 +615,12 @@ namespace zonetool::h1
 						return has_n0 ? "w_l_sm_replace_i0c0s0n0" : "w_l_sm_replace_i0c0s0";
 					}
 
-					if (has_misv && !is_blend && !is_atest)
+					if (has_misv && !is_blend)
 					{
+						if (is_atest)
+						{
+							return (!has_s0 && !has_n0) ? "mo_l_sm_atest_i0c0e0" : "mo_l_sm_atest_i0c0s0n0e0pa0";
+						}
 						if (has_s0) return "mo_l_sm_replace_i0c0s0n0e0_nocast";
 						return "mo_l_sm_replace_i0c0e0";
 					}
@@ -1339,6 +1343,58 @@ namespace zonetool::h1
 						iw7_techset = "m_" + iw7_techset.substr(3); // glass pieces have no self-vis data
 					}
 
+					if (iw7_techset.find("_unlit_") != std::string::npos && iw7_techset.find("_ct") == std::string::npos)
+					{
+						bool wants_ct = techset.find("_ct") != std::string::npos;
+						for (unsigned char i = 0; i < asset->constantCount && !wants_ct; i++)
+						{
+							const auto h = asset->constantTable[i].nameHash;
+							if (h == 3379990750u && asset->constantTable[i].literal[0] > 0.0f
+								&& std::fabs(asset->constantTable[i].literal[0] - 1.0f) > 1e-3f)
+							{
+								wants_ct = true;
+							}
+							else if (h == 3054254906u)
+							{
+								const auto* lit = asset->constantTable[i].literal;
+								if (std::fabs(lit[0] - 1.0f) > 1e-3f || std::fabs(lit[1] - 1.0f) > 1e-3f || std::fabs(lit[2] - 1.0f) > 1e-3f)
+								{
+									wants_ct = true;
+								}
+							}
+						}
+
+						if (wants_ct)
+						{
+							const bool has_src_ua = techset.find("_ua") != std::string::npos;
+							if (iw7_techset == "wc_unlit_replace_lin")
+							{
+								iw7_techset = "wc_unlit_replace_lin_ct";
+							}
+							else if (iw7_techset == "wc_unlit_add_lin_ndw")
+							{
+								iw7_techset = has_src_ua ? "wc_unlit_add_lin_ct_ndw_ua" : "wc_unlit_add_lin_ct_ndw";
+							}
+							else if (iw7_techset == "wc_unlit_blend_lin_ndw")
+							{
+								iw7_techset = has_src_ua ? "wc_unlit_blend_lin_ct_ndw_ua" : "wc_unlit_blend_lin_ct_ndw";
+							}
+							else if (iw7_techset == "mo_unlit_replace_lin")
+							{
+								const bool has_vcol = techset.starts_with("mc_") || techset.starts_with("mvc_") || techset.starts_with("mlc_");
+								iw7_techset = has_vcol ? "mco_unlit_replace_lin_ct" : "mo_unlit_replace_lin_ct";
+							}
+							else if (iw7_techset == "mo_unlit_add_lin_ndw")
+							{
+								iw7_techset = "mo_unlit_add_lin_ct_ndw";
+							}
+							else if (iw7_techset == "mo_unlit_blend_lin_ndw")
+							{
+								iw7_techset = "mo_unlit_blend_lin_ct_ndw";
+							}
+						}
+					}
+
 					const bool is_effect_ts = iw7_techset.starts_with("eq_") || iw7_techset.starts_with("particle_cloud_");
 					const bool is_ocean_ts = iw7_techset == "wc_h1_ocean" || iw7_techset == "wc_h1_ocean_foam";
 					is_packed_pa0 = !layered && !is_ocean_ts && !is_effect_ts && iw7_techset.find("pa0") != std::string::npos;
@@ -1459,6 +1515,20 @@ namespace zonetool::h1
 					return false;
 				}();
 
+				const bool is_unlit_ct_techset = is_unlit_techset && iw7_techset.find("_ct") != std::string::npos;
+				float unlit_hdr_scale = 1.0f;
+				if (is_unlit_ct_techset)
+				{
+					for (unsigned char i = 0; i < asset->constantCount; i++)
+					{
+						if (asset->constantTable[i].nameHash == 3379990750u && asset->constantTable[i].literal[0] > 0.0f)
+						{
+							unlit_hdr_scale = asset->constantTable[i].literal[0];
+							break;
+						}
+					}
+				}
+
 				ordered_json constant_table = json::array();
 				std::vector<std::pair<std::uint32_t, std::array<float, 4>>> ocean_constants;
 				for (int i = 0; i < asset->constantCount && techset != "2d" && !is_shadowcaster; i++)
@@ -1492,6 +1562,7 @@ namespace zonetool::h1
 					}
 					else if (constant_hash == 1033475292
 						|| (is_lit_techset && !keep_lit)
+						|| (is_unlit_ct_techset && constant_hash == 3379990750u)
 						|| (is_unlit_techset && !has_falloff && (constant_name == "falloffBegin" || constant_name == "falloffEndCo" || constant_name == "falloffParms"))
 						|| (is_unlit_techset && !has_ua && constant_name == "uvAnimParms")
 						|| (is_unlit_techset && (constant_name == "revealParams" || constant_name == "displacement" || constant_name == "detailScale" || constant_name.starts_with("envMapParms"))))
@@ -1511,6 +1582,13 @@ namespace zonetool::h1
 						literal_entry[1] = 0.5f;
 						literal_entry[2] = 0.0f;
 						literal_entry[3] = 0.0f;
+					}
+					else if (is_unlit_ct_techset && constant_hash == 3054254906u)
+					{
+						literal_entry[0] = asset->constantTable[i].literal[0] * unlit_hdr_scale;
+						literal_entry[1] = asset->constantTable[i].literal[1] * unlit_hdr_scale;
+						literal_entry[2] = asset->constantTable[i].literal[2] * unlit_hdr_scale;
+						literal_entry[3] = asset->constantTable[i].literal[3];
 					}
 					else
 					{
@@ -1571,7 +1649,7 @@ namespace zonetool::h1
 
 				if (!is_shadowcaster && !is_custom_ocean)
 				{
-					CONSTANT_TABLE_ADD_IF_NOT_FOUND("colorTint", 3054254906, 1.0f, 1.0f, 1.0f, 1.0f);
+					CONSTANT_TABLE_ADD_IF_NOT_FOUND("colorTint", 3054254906, unlit_hdr_scale, unlit_hdr_scale, unlit_hdr_scale, 1.0f);
 				}
 				if (iw7_techset == "w_shadowcaster")
 				{
@@ -1684,6 +1762,13 @@ namespace zonetool::h1
 							? gfximage::dump_packed_reveal(col ? col->u.image : nullptr, reveal->u.image, get_h1_reveal_sharpness(asset, 0))
 							: "$white",
 							zonetool::iw7::TS_ALPHA_REVEAL_THICKNESS_MAP, 's', 2771134132u);
+					}
+					if (iw7_techset.find("e0") != std::string::npos)
+					{
+						if (const auto* ems = find_texture(asset, 878789447u); ems && ems->u.image && ems->u.image->name)
+						{
+							add_packed(ems->u.image->name, zonetool::iw7::TS_COLOR_MAP, 'e', 878789447u);
+						}
 					}
 				}
 
@@ -1859,9 +1944,9 @@ namespace zonetool::h1
 					{
 						IMAGE_ADD_IF_NOT_FOUND("$white", 9, 19, 112, 115, 2771134132u);
 					}
-					if (iw7_techset.find("e0") != std::string::npos && !packed_images_opt)
+					if (iw7_techset.find("e0") != std::string::npos)
 					{
-						IMAGE_ADD_IF_NOT_FOUND("$black", 17, 19, 112, 101, 878789447u);
+						IMAGE_ADD_IF_NOT_FOUND("$black", zonetool::iw7::TS_COLOR_MAP, 19, 112, 101, 878789447u);
 					}
 				}
 				else if (iw7_techset == "2d" || is_unlit_techset || iw7_techset.starts_with("eq_effect_") || iw7_techset.starts_with("w_tools_"))

@@ -58,6 +58,37 @@ namespace zonetool::h1::converter::s2::scriptfile
 			return std::format("main()\n{{\n    level.tweakfile = 1;\n    maps\\createart\\{}_fog_hdr::setupfog();\n}}\n", map);
 		}
 
+		std::string add_generated_functions(std::string script, const std::string& source)
+		{
+			static const std::regex thread_call(R"re(\n\s*level thread (zt_\w+)\(\s*\);)re");
+			static const std::regex function_start(R"re((?:^|\n)(zt_\w+)\(\)\r?\n\{)re");
+
+			std::string calls;
+			for (std::sregex_iterator it(source.begin(), source.end(), thread_call), end; it != end; ++it)
+			{
+				calls += std::format("    level thread {}();\n", (*it)[1].str());
+			}
+
+			std::string functions;
+			for (std::sregex_iterator it(source.begin(), source.end(), function_start), end; it != end; ++it)
+			{
+				const auto start = static_cast<std::size_t>(it->position() + (source[it->position()] == '\n' ? 1 : 0));
+				const auto close = source.find("\n}", start);
+				if (close != std::string::npos)
+				{
+					functions += "\n" + source.substr(start, close + 2 - start) + "\n";
+				}
+			}
+
+			if (calls.empty() || functions.empty())
+			{
+				return script;
+			}
+
+			script.insert(script.rfind("}"), calls);
+			return script + functions;
+		}
+
 		std::optional<std::string> make_s2_map_script(const std::string& name, const std::string& source)
 		{
 			const auto map = filesystem::get_fastfile();
@@ -66,7 +97,8 @@ namespace zonetool::h1::converter::s2::scriptfile
 				return {};
 			}
 
-			return make_map_setup_script(map, source, {.ambient_play = "_func_11A", .keep_dvars = false}); // ambientplay (0x140514B40)
+			const auto script = make_map_setup_script(map, source, {.ambient_play = "_func_11A", .keep_dvars = false}); // ambientplay (0x140514B40)
+			return add_generated_functions(script, source);
 		}
 
 		void dump_minimap(const std::string& source)
