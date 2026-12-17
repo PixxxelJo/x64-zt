@@ -3,6 +3,7 @@
 #include "include.hpp"
 
 #include "assets/clipmap.hpp"
+#include "assets/collisiontile.hpp"
 #include "assets/comworld.hpp"
 #include "assets/gfximage.hpp"
 #include "assets/gfxworld.hpp"

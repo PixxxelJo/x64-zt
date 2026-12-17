@@ -4029,25 +4029,35 @@ namespace zonetool::jup
 
 	struct VtmSurfaceMapsEntry
 	{
-		char unknown0[8];
+		unsigned int name;
 		PhysicsAsset* physicsAsset;
 		XModelDetailCollision* detailCollision;
-		char unknown18[0x14];
+		void* shapes[2];
+		unsigned short shapeTags[2];
 		unsigned int unknown30Count;
 		VtmSurfaceMapsEntryUnknown30* unknown30;
 	}; assert_sizeof(VtmSurfaceMapsEntry, 0x38);
+	assert_offsetof(VtmSurfaceMapsEntry, unknown30Count, 0x2C);
 
 	struct VtmSurfaceMapsList
 	{
 		unsigned int entryCount;
 		VtmSurfaceMapsEntry* entries;
-		char unknown10[0x10];
+		unsigned int structureMemoryCost;
+		unsigned int numInstances;
+		unsigned int assetCost;
+		char unknown1C[0x4];
 	}; assert_sizeof(VtmSurfaceMapsList, 0x20);
 
 	struct VtmSurfaceMapsData
 	{
 		XHash name;
-		char unknown8[0x20];
+		unsigned int index;
+		unsigned int unknownC;
+		char gridId[2];
+		char unknown12[2];
+		vec3_t origin;
+		char unknown20[8];
 		const char* unknown28;
 		VtmSurfaceMapsList* list;
 		char unknown38[0x10];
@@ -4057,8 +4067,10 @@ namespace zonetool::jup
 		unsigned int unknown68Size;
 		unsigned char* unknown68;
 		unsigned char* unknown70;
-		char unknown78[8];
+		unsigned int worldCollisionShapeIdx;
+		char unknown7C[4];
 	}; assert_sizeof(VtmSurfaceMapsData, 0x80);
+	assert_offsetof(VtmSurfaceMapsData, origin, 0x14);
 
 	enum StreamKeyFlags : std::uint8_t
 	{

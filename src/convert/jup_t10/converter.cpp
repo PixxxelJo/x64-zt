@@ -162,6 +162,9 @@ namespace zonetool::convert::jup_t10
 			case source::ASSET_TYPE_XMODEL_DETAIL_COLLISION:
 				target::physics::dump(header_as<source::XModelDetailCollision>(header));
 				break;
+			case source::ASSET_TYPE_VTM_SURFACEMAPSDATA:
+				target::collisiontile::dump(header_as<source::VtmSurfaceMapsData>(header));
+				break;
 			default:
 				skipped_types[type]++;
 				break;

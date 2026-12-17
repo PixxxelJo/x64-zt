@@ -14403,14 +14403,19 @@ namespace zonetool::t10
 	{
 		unsigned int numModels;
 		StaticModelCollisionCompressedModel* models;
-		char unknown10[0x8];
+		unsigned int numInstances;
+		char unknown14[0x4];
 	}; assert_sizeof(StaticModelCollisionCompressedModelList, 0x18);
 
 	struct CollisionTileModels
 	{
 		unsigned int listCount;
 		StaticModelCollisionCompressedModelList* lists;
-		char unknown10[0x18];
+		unsigned int numModels;
+		unsigned int numInstances;
+		unsigned int structureMemoryCost;
+		unsigned int assetCost;
+		char unknown20[0x8];
 	}; assert_sizeof(CollisionTileModels, 0x28);
 
 	struct CollisionTile
@@ -14423,17 +14428,20 @@ namespace zonetool::t10
 		char* unknown30;
 		char* unknown38;
 		char* unknown40;
-		char unknown48[0x14];
+		unsigned int index;
+		unsigned int unknown4C;
+		vec3_t origin;
 		unsigned int unknown28Size;
 		unsigned int unknown38Size;
-		char unknown64[0x4];
+		unsigned int worldCollisionShapeIdx;
 		unsigned int unknown68;
 		char unknown6C[0x4];
 		char* unknown70;
 		unsigned int unknown78;
 		char unknown7C[0x4];
 		unsigned int* unknown80;
-		char unknown88[0x8];
+		char gridId[2];
+		char unknown8A[0x6];
 	}; assert_sizeof(CollisionTile, 0x90);
 	assert_offsetof(CollisionTile, unknown28Size, 0x5C);
 	assert_offsetof(CollisionTile, unknown80, 0x80);
