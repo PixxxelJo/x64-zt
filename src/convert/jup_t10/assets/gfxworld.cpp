@@ -2,7 +2,9 @@
 
 #include "../include.hpp"
 #include "gfxworld.hpp"
+#include "gfximage.hpp"
 #include "xsurface.hpp"
+#include "xmodel.hpp"
 
 namespace zonetool::jup::converter::t10::gfxworld
 {
@@ -392,6 +394,9 @@ namespace zonetool::jup::converter::t10::gfxworld
 				converted.endSurfIndex = node.endSurfIndex;
 				converted.surfaceCount = node.endSurfIndex - node.startSurfIndex;
 				converted.childCount = node.childCount;
+				converted.startSmodelIndex = node.startSmodelIndex;
+				converted.endSmodelIndex = node.endSmodelIndex;
+				converted.smodelCount = static_cast<unsigned short>(node.endSmodelIndex - node.startSmodelIndex);
 				converted.childrenOffset = node.childrenOffset / static_cast<int>(sizeof(GfxWorldAabbNode))
 					* static_cast<int>(sizeof(target::GfxWorldAabbNode));
 			}
@@ -400,6 +405,8 @@ namespace zonetool::jup::converter::t10::gfxworld
 			result.nodes = reinterpret_cast<unsigned char*>(converted_nodes);
 			result.surfaceIndexCount = planes.surfaceIndexCount;
 			result.surfaceIndices = copy_array(planes.surfaceIndices, planes.surfaceIndexCount, allocator);
+			result.smodelIndexCount = planes.smodelIndexCount;
+			result.smodelIndices = copy_array(planes.smodelIndices, planes.smodelIndexCount, allocator);
 		}
 
 		target::GfxWorldHeightfield* convert_heightfields(const GfxWorldUnknown1A70* source, const unsigned int count, utils::memory::allocator& allocator)
@@ -696,8 +703,7 @@ namespace zonetool::jup::converter::t10::gfxworld
 				{
 					if (const auto model = smodels.models[i].unknown0)
 					{
-						result.models[i].model = allocator.allocate<target::XModel>();
-						result.models[i].model->hash.value = model->hash.value;
+						result.models[i].model = xmodel::reference(model, allocator);
 					}
 
 					result.models[i].flags = static_cast<unsigned char>(smodels.models[i].unknown8[0] & ~target::STATIC_MODEL_FLAG_UNKNOWN_10);
@@ -896,6 +902,42 @@ namespace zonetool::jup::converter::t10::gfxworld
 			return result;
 		}
 
+		target::GfxLightmapAtlasDataTemp* convert_lightmaps(const GfxLightmapAtlasDataTemp* source, const std::string& zone_name, utils::memory::allocator& allocator)
+		{
+			if (!source)
+			{
+				return nullptr;
+			}
+
+			const auto result = allocator.allocate<target::GfxLightmapAtlasDataTemp>();
+			result->transientZone = source->transientZone;
+			result->numLightmaps = source->numLightmaps;
+			result->firstLightmapIndex = source->firstLightmapIndex;
+			result->lightmapType = static_cast<target::GfxLightmapType>(source->lightmapType);
+			for (auto i = 0u; i < std::size(source->lightmaps); i++)
+			{
+				for (auto j = 0u; j < std::size(source->lightmaps[i].textures); j++)
+				{
+					const auto& texture = source->lightmaps[i].textures[j];
+					auto& converted = result->lightmaps[i].textures[j];
+					std::memcpy(&converted.desc, &texture.desc, sizeof(converted.desc));
+					std::memcpy(&converted.textureId, &texture.textureId, sizeof(converted.textureId));
+
+					const auto format = gfximage::convert_format(static_cast<unsigned char>(texture.desc.format));
+					if (!format)
+					{
+						ZONETOOL_WARNING("gfxworldtransientzone \"%s\": lightmap %u texture %u pixel format %u has no T10 format", zone_name.data(), i, j, static_cast<unsigned int>(texture.desc.format));
+						continue;
+					}
+
+					converted.desc.format = *format;
+					converted.pixels = copy_array(texture.pixels, texture.desc.totalSize, allocator);
+				}
+			}
+
+			return result;
+		}
+
 		target::GfxWorldTransientZone* convert(const GfxWorldTransientZone* asset, utils::memory::allocator& allocator)
 		{
 			const auto result = allocator.allocate<target::GfxWorldTransientZone>();
@@ -924,6 +966,7 @@ namespace zonetool::jup::converter::t10::gfxworld
 			verts.unknown30Size = static_cast<unsigned int>(packed->stream.size());
 			verts.unknown30 = copy_bytes<char>(packed->stream.data(), packed->stream.size(), allocator);
 
+			result->tempLightmapData = convert_lightmaps(asset->tempLightmapData, xhash_name(asset->name), allocator);
 			result->decalVolumes = convert_transient_decal_volumes(asset->decalVolumes, allocator);
 			result->unknownC8 = convert_transient_unknown_c8(asset->unknown98, allocator);
 

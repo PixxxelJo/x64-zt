@@ -268,13 +268,18 @@ namespace zonetool::jup::converter::t10::xmodel
 		return hash;
 	}
 
+	target::XModel* reference(const XModel* asset, utils::memory::allocator& allocator)
+	{
+		const auto result = allocator.allocate<target::XModel>();
+		result->hash.value = asset->hash.value;
+		result->name = allocator.duplicate_string(asset->name ? asset->name : xhash_name(asset->hash));
+		return result;
+	}
+
 	target::XModel* convert(XModel* asset, utils::memory::allocator& allocator)
 	{
-		const std::string name = asset->name ? asset->name : xhash_name(asset->hash);
-		const auto result = allocator.allocate<target::XModel>();
-
-		result->hash.value = asset->hash.value;
-		result->name = allocator.duplicate_string(name);
+		const auto result = reference(asset, allocator);
+		const std::string name = result->name;
 		result->numsurfs = asset->numsurfs;
 		result->numLods = asset->numLods;
 		result->unknown13 = asset->unknown13;

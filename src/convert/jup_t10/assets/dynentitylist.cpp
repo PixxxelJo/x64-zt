@@ -2,6 +2,7 @@
 
 #include "../include.hpp"
 #include "dynentitylist.hpp"
+#include "xmodel.hpp"
 
 namespace zonetool::jup::converter::t10::dynentitylist
 {
@@ -38,8 +39,7 @@ namespace zonetool::jup::converter::t10::dynentitylist
 		{
 			if (source.baseModel)
 			{
-				result.baseModel = allocator.allocate<target::XModel>();
-				result.baseModel->hash.value = source.baseModel->hash.value;
+				result.baseModel = xmodel::reference(source.baseModel, allocator);
 			}
 
 			if (source.linkTo)

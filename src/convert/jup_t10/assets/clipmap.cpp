@@ -3,6 +3,7 @@
 #include "../include.hpp"
 #include "clipmap.hpp"
 #include "havok.hpp"
+#include "mapents.hpp"
 
 namespace zonetool::jup::converter::t10::clipmap
 {
@@ -35,9 +36,29 @@ namespace zonetool::jup::converter::t10::clipmap
 			return allocator.duplicate_string(world->baseName);
 		}
 
-		float linear_to_srgb(const float value)
+		const Material* find_sky_material(const clipMap_t* asset)
 		{
-			return std::pow(std::max(value, 0.0f), 1.0f / 2.2f);
+			const auto* world = static_cast<const GfxWorld*>(db_find_asset(ASSET_TYPE_GFXWORLD, xhash_name(asset->name)));
+			if (!world)
+			{
+				return nullptr;
+			}
+
+			for (auto i = 0u; i < world->surfaces.materialCount; i++)
+			{
+				const auto* material = world->surfaces.materials[i];
+				if (material && (material->surfaceFlags & SURFACE_FLAG_SKY))
+				{
+					return material;
+				}
+			}
+
+			return nullptr;
+		}
+
+		const Material* sky_material(const clipMap_t* asset, const ClipMapUnknown18& record)
+		{
+			return record.material ? record.material : find_sky_material(asset);
 		}
 
 		target::LightState* make_light_state(const clipMap_t* asset, utils::memory::allocator& allocator)
@@ -47,35 +68,37 @@ namespace zonetool::jup::converter::t10::clipmap
 			result->sunColor[0] = 1.0f;
 			result->sunColor[1] = 1.0f;
 			result->sunColor[2] = 1.0f;
-			result->unknown24 = 1.0f;
+
+			const auto sun_color = asset->mapEnts ? mapents::worldspawn_vector(asset->mapEnts, "suncolor") : std::nullopt;
+			if (sun_color)
+			{
+				std::memcpy(result->sunColor, sun_color->data(), sizeof(result->sunColor));
+			}
+			else
+			{
+				ZONETOOL_WARNING("clipmap \"%s\": worldspawn has no suncolor", xhash_name(asset->name).data());
+			}
 
 			const auto sun = asset->unknown18 && asset->unknown20 ? &asset->unknown18[0] : nullptr;
 			if (sun)
 			{
 				const auto dir = &sun->unknown18[0];
-				const auto color = &sun->unknown18[3];
-				for (auto i = 0; i < 3; i++)
-				{
-					result->sunColor[i] = linear_to_srgb(color[i]);
-				}
-
 				result->sunAngles[0] = std::asin(-std::clamp(dir[2], -1.0f, 1.0f)) * 180.0f / std::numbers::pi_v<float>;
 				result->sunAngles[1] = std::atan2(dir[1], dir[0]) * 180.0f / std::numbers::pi_v<float>;
 				result->unknown4C = sun->skyRotationAngles[1];
 
-				if (sun->material)
+				if (const auto* material = sky_material(asset, *sun))
 				{
-					result->material0 = name_reference<target::Material>(sun->material->name.value, allocator);
+					result->material0 = name_reference<target::Material>(material->name.value, allocator);
 				}
 			}
 
-			result->unknown60[0] = 1.0f;
 			result->unknown60[1] = 1.0f;
 			result->unknown78[0] = 1.0f;
 			result->unknown78[1] = 1.0f;
 			result->unknown84 = 8.0f;
-			result->unknown88 = 5810.9f;
-			result->unknown8C = 55.556f;
+			result->unknown88 = 5810.9277f;
+			result->unknown8C = 55.5556f;
 			result->unknownD0 = allocator.duplicate_string("day");
 			return result;
 		}
@@ -101,9 +124,9 @@ namespace zonetool::jup::converter::t10::clipmap
 				std::memcpy(converted.unknown44, record.unknown44, sizeof(converted.unknown44));
 				std::memcpy(converted.unknown60, record.unknown58, sizeof(converted.unknown60));
 
-				if (record.material)
+				if (const auto* material = sky_material(asset, record))
 				{
-					converted.material = name_reference<target::Material>(record.material->name.value, allocator);
+					converted.material = name_reference<target::Material>(material->name.value, allocator);
 				}
 
 				if (record.entries && record.entryCount)

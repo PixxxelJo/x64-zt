@@ -9,65 +9,65 @@
 
 namespace zonetool::jup::converter::t10::gfximage
 {
+	namespace target = zonetool::t10;
+
+	std::optional<target::GfxPixelFormat> convert_format(const unsigned char format)
+	{
+		switch (format)
+		{
+		case GFX_PF_INVALID: return target::GFX_PF_INVALID;
+		case GFX_PF_R8: return target::GFX_PF_R8;
+		case GFX_PF_A8: return target::GFX_PF_A8;
+		case GFX_PF_L8: return target::GFX_PF_L8;
+		case GFX_PF_R8G8: return target::GFX_PF_R8G8;
+		case GFX_PF_L8A8: return target::GFX_PF_L8A8;
+		case GFX_PF_R8G8B8A8: return target::GFX_PF_R8G8B8A8;
+		case GFX_PF_R8G8B8A8_SRGB: return target::GFX_PF_R8G8B8A8_SRGB;
+		case GFX_PF_R8_SNORM: return target::GFX_PF_R8_SNORM;
+		case GFX_PF_R8G8_SNORM: return target::GFX_PF_R8G8_SNORM;
+		case GFX_PF_R16: return target::GFX_PF_R16;
+		case GFX_PF_R16G16: return target::GFX_PF_R16G16;
+		case GFX_PF_R16G16B16A16: return target::GFX_PF_R16G16B16A16;
+		case GFX_PF_R16_SNORM: return target::GFX_PF_R16_SNORM;
+		case GFX_PF_R16G16_SNORM: return target::GFX_PF_R16G16_SNORM;
+		case GFX_PF_R16G16B16A16_SNORM: return target::GFX_PF_R16G16B16A16_SNORM;
+		case GFX_PF_R16F: return target::GFX_PF_R16F;
+		case GFX_PF_R16G16F: return target::GFX_PF_R16G16F;
+		case GFX_PF_R16G16B16A16F: return target::GFX_PF_R16G16B16A16F;
+		case GFX_PF_R32F: return target::GFX_PF_R32F;
+		case GFX_PF_R32G32F: return target::GFX_PF_R32G32F;
+		case GFX_PF_R32G32B32A32F: return target::GFX_PF_R32G32B32A32F;
+		case GFX_PF_R8_UINT: return target::GFX_PF_R8_UINT;
+		case GFX_PF_R16_UINT: return target::GFX_PF_R16_UINT;
+		case GFX_PF_R32_UINT: return target::GFX_PF_R32_UINT;
+		case GFX_PF_R32G32_UINT: return target::GFX_PF_R32G32_UINT;
+		case GFX_PF_R32G32B32A32_UINT: return target::GFX_PF_R32G32B32A32_UINT;
+		case GFX_PF_R10G10B10A2_UINT: return target::GFX_PF_R10G10B10A2_UINT;
+		case GFX_PF_R5G6B5: return target::GFX_PF_R5G6B5;
+		case GFX_PF_R4G4B4A4: return target::GFX_PF_R4G4B4A4;
+		case GFX_PF_R10G10B10A2: return target::GFX_PF_R10G10B10A2;
+		case GFX_PF_R9G9B9E5_SHAREDEXP: return target::GFX_PF_R9G9B9E5_SHAREDEXP;
+		case GFX_PF_R11G11B10F: return target::GFX_PF_R11G11B10F;
+		case GFX_PF_BC1: return target::GFX_PF_BC1;
+		case GFX_PF_BC1_SRGB: return target::GFX_PF_BC1_SRGB;
+		case GFX_PF_BC2: return target::GFX_PF_BC2;
+		case GFX_PF_BC2_SRGB: return target::GFX_PF_BC2_SRGB;
+		case GFX_PF_BC3: return target::GFX_PF_BC3;
+		case GFX_PF_BC3_SRGB: return target::GFX_PF_BC3_SRGB;
+		case GFX_PF_BC4: return target::GFX_PF_BC4;
+		case GFX_PF_BC5: return target::GFX_PF_BC5;
+		case GFX_PF_BC5S: return target::GFX_PF_BC5S;
+		case GFX_PF_BC6H: return target::GFX_PF_BC6H;
+		case GFX_PF_BC6HS: return target::GFX_PF_BC6HS;
+		case GFX_PF_BC7: return target::GFX_PF_BC7;
+		case GFX_PF_BC7_SRGB: return target::GFX_PF_BC7_SRGB;
+		case GFX_PF_R8G8B8A8_SNORM: return target::GFX_PF_R8G8B8A8_SNORM;
+		default: return {};
+		}
+	}
+
 	namespace
 	{
-		namespace target = zonetool::t10;
-
-		std::optional<target::GfxPixelFormat> convert_format(const unsigned char format)
-		{
-			switch (format)
-			{
-			case GFX_PF_INVALID: return target::GFX_PF_INVALID;
-			case GFX_PF_R8: return target::GFX_PF_R8;
-			case GFX_PF_A8: return target::GFX_PF_A8;
-			case GFX_PF_L8: return target::GFX_PF_L8;
-			case GFX_PF_R8G8: return target::GFX_PF_R8G8;
-			case GFX_PF_L8A8: return target::GFX_PF_L8A8;
-			case GFX_PF_R8G8B8A8: return target::GFX_PF_R8G8B8A8;
-			case GFX_PF_R8G8B8A8_SRGB: return target::GFX_PF_R8G8B8A8_SRGB;
-			case GFX_PF_R8_SNORM: return target::GFX_PF_R8_SNORM;
-			case GFX_PF_R8G8_SNORM: return target::GFX_PF_R8G8_SNORM;
-			case GFX_PF_R16: return target::GFX_PF_R16;
-			case GFX_PF_R16G16: return target::GFX_PF_R16G16;
-			case GFX_PF_R16G16B16A16: return target::GFX_PF_R16G16B16A16;
-			case GFX_PF_R16_SNORM: return target::GFX_PF_R16_SNORM;
-			case GFX_PF_R16G16_SNORM: return target::GFX_PF_R16G16_SNORM;
-			case GFX_PF_R16G16B16A16_SNORM: return target::GFX_PF_R16G16B16A16_SNORM;
-			case GFX_PF_R16F: return target::GFX_PF_R16F;
-			case GFX_PF_R16G16F: return target::GFX_PF_R16G16F;
-			case GFX_PF_R16G16B16A16F: return target::GFX_PF_R16G16B16A16F;
-			case GFX_PF_R32F: return target::GFX_PF_R32F;
-			case GFX_PF_R32G32F: return target::GFX_PF_R32G32F;
-			case GFX_PF_R32G32B32A32F: return target::GFX_PF_R32G32B32A32F;
-			case GFX_PF_R8_UINT: return target::GFX_PF_R8_UINT;
-			case GFX_PF_R16_UINT: return target::GFX_PF_R16_UINT;
-			case GFX_PF_R32_UINT: return target::GFX_PF_R32_UINT;
-			case GFX_PF_R32G32_UINT: return target::GFX_PF_R32G32_UINT;
-			case GFX_PF_R32G32B32A32_UINT: return target::GFX_PF_R32G32B32A32_UINT;
-			case GFX_PF_R10G10B10A2_UINT: return target::GFX_PF_R10G10B10A2_UINT;
-			case GFX_PF_R5G6B5: return target::GFX_PF_R5G6B5;
-			case GFX_PF_R4G4B4A4: return target::GFX_PF_R4G4B4A4;
-			case GFX_PF_R10G10B10A2: return target::GFX_PF_R10G10B10A2;
-			case GFX_PF_R9G9B9E5_SHAREDEXP: return target::GFX_PF_R9G9B9E5_SHAREDEXP;
-			case GFX_PF_R11G11B10F: return target::GFX_PF_R11G11B10F;
-			case GFX_PF_BC1: return target::GFX_PF_BC1;
-			case GFX_PF_BC1_SRGB: return target::GFX_PF_BC1_SRGB;
-			case GFX_PF_BC2: return target::GFX_PF_BC2;
-			case GFX_PF_BC2_SRGB: return target::GFX_PF_BC2_SRGB;
-			case GFX_PF_BC3: return target::GFX_PF_BC3;
-			case GFX_PF_BC3_SRGB: return target::GFX_PF_BC3_SRGB;
-			case GFX_PF_BC4: return target::GFX_PF_BC4;
-			case GFX_PF_BC5: return target::GFX_PF_BC5;
-			case GFX_PF_BC5S: return target::GFX_PF_BC5S;
-			case GFX_PF_BC6H: return target::GFX_PF_BC6H;
-			case GFX_PF_BC6HS: return target::GFX_PF_BC6HS;
-			case GFX_PF_BC7: return target::GFX_PF_BC7;
-			case GFX_PF_BC7_SRGB: return target::GFX_PF_BC7_SRGB;
-			case GFX_PF_R8G8B8A8_SNORM: return target::GFX_PF_R8G8B8A8_SNORM;
-			default: return {};
-			}
-		}
-
 		bool write_stream_part(const std::uint64_t key, const stream_reader& read)
 		{
 			const auto path = filesystem::get_dump_path() + zonetool::xpak::get_entry_name(key);

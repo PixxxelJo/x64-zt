@@ -651,6 +651,43 @@ namespace zonetool::jup::converter::t10::mapents
 		}
 	}
 
+	std::optional<std::array<float, 3>> worldspawn_vector(const MapEnts* asset, const std::string_view key)
+	{
+		unsigned int dropped = 0;
+		const auto& table = asset->entityTable;
+		const auto classname = scr_hash("classname");
+		const auto wanted = scr_hash(key);
+		for (const auto& entity : read_entities(table, dropped))
+		{
+			if (!std::ranges::any_of(entity, [&](const entity_item& item) { return item.key == classname && item.string == "worldspawn"; }))
+			{
+				continue;
+			}
+
+			for (const auto& item : entity)
+			{
+				std::array<float, 3> value{};
+				if (item.key != wanted)
+				{
+					continue;
+				}
+
+				if (item.type == ENTITY_ITEM_VECTOR && item.index < table.vectorCount)
+				{
+					std::memcpy(value.data(), table.vectors[item.index], sizeof(vec3_t));
+					return value;
+				}
+
+				if (item.type == ENTITY_ITEM_STRING && std::sscanf(item.string.data(), "%f %f %f", &value[0], &value[1], &value[2]) == 3)
+				{
+					return value;
+				}
+			}
+		}
+
+		return {};
+	}
+
 	void dump(MapEnts* asset)
 	{
 		utils::memory::allocator allocator;

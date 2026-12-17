@@ -2739,8 +2739,9 @@ namespace zonetool::t10
 		unsigned int transientZone;
 		unsigned int numLightmaps;
 		unsigned int firstLightmapIndex;
+		unsigned int unknownC;
 		GfxLightmapType lightmapType;
-		char unknown10[8];
+		char unknown14[4];
 		GfxLightmapRaw lightmaps[32];
 	}; assert_sizeof(GfxLightmapAtlasDataTemp, 0xF18);
 
