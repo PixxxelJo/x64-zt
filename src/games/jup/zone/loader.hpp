@@ -34,5 +34,8 @@ namespace zonetool::jup
 
 	std::string decrypt_script_string(const char* string);
 
+	using load_until_last = std::function<bool(XAssetType)>;
+
 	std::unique_ptr<loaded_zone> load_zone(const std::filesystem::path& path, const load_stop& stop = {});
+	std::unique_ptr<loaded_zone> load_zone(const std::filesystem::path& path, const load_stop& stop, const load_until_last& wanted);
 }

@@ -2843,13 +2843,30 @@ namespace zonetool::jup
 	assert_offsetof(GfxLightGridVolume, buffer, 0x38);
 	assert_offsetof(GfxLightGridVolume, unknown70, 0x70);
 
+	struct GfxLightGridAtlasEntry
+	{
+		vec3_t uvScale;
+		unsigned char volumeSize[3];
+		unsigned char basis;
+		vec3_t uvBias;
+		unsigned int firstSample;
+	}; assert_sizeof(GfxLightGridAtlasEntry, 0x20);
+
 	struct GfxLightGridChunk
 	{
-		char unknown0[0x44];
-		int unknown78Count;
-		char unknown48[0x8];
+		vec3_t min;
+		vec3_t max;
+		float unknown18[4];
+		unsigned int dim[3];
+		unsigned int unknown34;
+		unsigned int topCount;
+		unsigned int internalCount;
+		unsigned int leafCount;
+		unsigned int probeCount;
+		unsigned int brickCount;
+		unsigned int unknown4C;
 		CompressedBuffer buffer;
-		char* unknown78;
+		char* probeData;
 		char unknown80[0x8];
 	}; assert_sizeof(GfxLightGridChunk, 0x88);
 	assert_offsetof(GfxLightGridChunk, buffer, 0x50);
@@ -12120,7 +12137,7 @@ namespace zonetool::jup
 	{
 		GfxLightmapType lightmapType;
 		unsigned int lightmapCount;
-		float unknown8;
+		float lightmapScale;
 		char unknownC[0x4];
 		unsigned int* lightmapTransientIndex;
 	}; assert_sizeof(GfxWorldUnknown15C8, 0x18);
@@ -12188,7 +12205,16 @@ namespace zonetool::jup
 		GfxImage* unknown8;
 		GfxImage* unknown10;
 		GfxImage* unknown18;
-		char unknown20[0x160];
+		vec4_t boundsMin;
+		vec4_t boundsMax;
+		vec4_t skyScale;
+		vec4_t skyBias;
+		vec4_t gridBounds;
+		vec4_t uvScaleBias[3];
+		float skySH[8];
+		vec4_t skyBasis[3];
+		float gridDims[4];
+		char unknown100[0x80];
 		GfxImage* unknown180;
 		GfxImage* unknown188;
 		GfxImage* unknown190;

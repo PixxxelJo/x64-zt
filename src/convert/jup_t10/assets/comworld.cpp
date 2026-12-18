@@ -42,7 +42,7 @@ namespace zonetool::jup::converter::t10::comworld
 		void convert_light(const ComPrimaryLight& light, target::ComPrimaryLight& result)
 		{
 			std::memcpy(result.unknown20, light.unknown8, sizeof(result.unknown20));
-			result.intensity = light.intensity;
+			result.intensity = (light.type == 2 || light.type == 3) ? light.intensity * 0.001f : light.intensity;
 			std::memcpy(result.colorLinearSrgb, light.colorLinearSrgb, sizeof(result.colorLinearSrgb));
 			std::memcpy(result.dir, light.dir, sizeof(result.dir));
 			std::memcpy(result.up, light.up, sizeof(result.up));
@@ -273,5 +273,16 @@ namespace zonetool::jup::converter::t10::comworld
 		const auto converted = convert(asset, allocator);
 		target::com_world::dump(converted);
 		add_csv_row(target::type_to_string(target::ASSET_TYPE_COMWORLD), target::get_asset_name(target::ASSET_TYPE_COMWORLD, converted));
+	}
+
+	void dump_ies_profile(GfxLightIesProfile* asset)
+	{
+		target::GfxLightIesProfile converted{};
+		std::memcpy(&converted, asset, offsetof(target::GfxLightIesProfile, unknown20));
+		const unsigned int tail[2] = {1u, 0u};
+		std::memcpy(converted.unknown20, tail, sizeof(converted.unknown20));
+		target::ies_profile::dump(&converted);
+		add_csv_row(target::type_to_string(target::ASSET_TYPE_IESPROFILE),
+			target::get_asset_name(target::ASSET_TYPE_IESPROFILE, &converted));
 	}
 }

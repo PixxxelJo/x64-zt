@@ -472,13 +472,13 @@ namespace zonetool::t10
 			walk_static_models(walk, world.smodels);
 			walk_lights(walk, world);
 			walk_cells(walk, world.cells);
-			walk.array(world.unknown5820, world.unknown5814Count, 3);
+			walk.array(world.lightmapTransientIndex, world.lightmapCount, 3);
 			walk_lightset(walk, world.lightset);
 			walk_images(walk, world.images);
 			walk.array(world.outdoorLookupMatrices, world.outdoorLookupMatrixCount * 0x40, 63);
-			walk.array(world.unknown5AF0, world.unknown5AE8Count * 0x40, 63);
+			walk.array(world.outdoorLookupMatrices2, world.outdoorLookupMatrixCount2 * 0x40, 63);
 			walk_reflection_probes(walk, world.reflectionProbes);
-			walk.array(world.unknown5B70, world.unknown5B68Count * 0x18, 3);
+			walk.array(world.lightingZoneBounds, world.lightingZoneCount, 3);
 			walk_heightfields(walk, world.heightfields, world.heightfieldCount);
 			walk_heightfields(walk, world.unknown5BB8, world.unknown5BACCount);
 			walk.array(world.unknown6478, world.unknown6470Count * 0x20, 3);

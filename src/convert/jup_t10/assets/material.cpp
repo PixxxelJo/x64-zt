@@ -6,6 +6,7 @@
 
 #include <formats/xpak.hpp>
 #include <io/game_files.hpp>
+#include <jup/zone/loader.hpp>
 #include <t10/xpak.hpp>
 #include <utils/io.hpp>
 
@@ -14,6 +15,45 @@ namespace zonetool::jup::converter::t10::material
 	namespace
 	{
 		namespace target = zonetool::t10;
+
+		constexpr std::uint64_t xhash_value_mask = 0x7FFFFFFFFFFFFFFFull;
+
+		std::uint64_t bare_hash(const std::uint64_t hash)
+		{
+			return hash & xhash_value_mask;
+		}
+
+		constexpr std::uint64_t jup_minimap_techset = 0x64804a97dad66dc8ull;
+		constexpr std::uint64_t t10_minimap_techset = 0x59f1326d1bc11867ull;
+		constexpr std::uint32_t jup_flag_world = 0x200000u;
+		constexpr std::uint32_t jup_flag_model = 0x80000u;
+		constexpr std::uint32_t jup_flag_lit = 0x10000u;
+		constexpr std::uint32_t jup_flag_vblend = 0x2u;
+		constexpr std::uint64_t t10_flag_world = 0x100000ull;
+		constexpr std::uint64_t t10_flag_model = 0x20000ull;
+		constexpr std::uint64_t t10_flag_lit = 0x4000ull;
+		constexpr std::uint64_t t10_flag_vblend = 0x2ull;
+
+		const std::unordered_set<std::uint64_t> bo6_global_default_images = {
+			0x4a882744bc523875ull,
+			0x3c29eeff15212c37ull,
+			0x5c2d1c3e952cb190ull,
+			0x69bdf91e5df876f5ull,
+			0x51618a6ea1648506ull,
+			0x5c1a5cb2642a714eull,
+		};
+
+		const std::array<std::string, 9> jup_common_zones = {
+			"code_post_gfx",
+			"global_stream_mp",
+			"ingame_base_mp",
+			"global_shared_mp",
+			"global",
+			"ingame_shared_mp",
+			"ingame_mp",
+			"global_base_mp",
+			"ingame",
+		};
 
 		struct slot_table
 		{
@@ -35,10 +75,10 @@ namespace zonetool::jup::converter::t10::material
 			return table;
 		}
 
-		std::set<unsigned char> slot_set(const Material* asset)
+		std::set<unsigned char> slot_set(const unsigned short* entries, const unsigned char count)
 		{
 			std::set<unsigned char> slots;
-			for (const auto& [slot, index] : read_slots(asset->unknown28, asset->unknown18Count).index_of_slot)
+			for (const auto& [slot, index] : read_slots(entries, count).index_of_slot)
 			{
 				slots.emplace(slot);
 			}
@@ -46,18 +86,68 @@ namespace zonetool::jup::converter::t10::material
 			return slots;
 		}
 
+		int draw_bucket(const unsigned char camera_region, const unsigned char sort_key)
+		{
+			if (camera_region != 0)
+			{
+				return 2;
+			}
+
+			return sort_key >= 6 ? 1 : 0;
+		}
+
+		int layer_count(const std::set<unsigned char>& tex_slots, const std::set<unsigned char>& const_slots)
+		{
+			auto max_layer = 0;
+			for (const auto slot : tex_slots)
+			{
+				if (slot >= 0x52 && slot < 0x52 + 0x0E * 4)
+				{
+					max_layer = std::max(max_layer, static_cast<int>((slot - 0x52) / 0x0E) + 1);
+				}
+			}
+
+			for (const auto slot : const_slots)
+			{
+				if (slot >= 0x67 && slot < 0x67 + 0x0A * 4)
+				{
+					max_layer = std::max(max_layer, static_cast<int>((slot - 0x67) / 0x0A) + 1);
+				}
+			}
+
+			return max_layer;
+		}
+
 		bool is_decal_volume(const Material* asset)
 		{
 			return asset->unknown10 == MATERIAL_UNKNOWN10_DECAL_VOLUME;
 		}
 
-		struct donor
+		struct material_profile
 		{
-			const Material* control;
-			const target::Material* material;
+			bool sky;
+			bool world;
+			bool model;
+			bool lit;
+			bool vblend;
+			int bucket;
+			int layers;
+			std::set<unsigned char> tex_slots;
+			std::set<unsigned char> const_slots;
 		};
 
-		const std::array<std::string, 2> donor_zones = {"mp_t10_nuketown", "mp_t10_sm_eclipse"};
+		struct donor_candidate
+		{
+			const target::Material* material;
+			material_profile profile;
+		};
+
+		const std::array<std::string, 4> donor_zones = {
+			"mp_t10_nuketown",
+			"mp_t10_sm_eclipse",
+			"mp_t10_sm_vorkuta_mine",
+			"mp_t10_sm_blitz",
+		};
 
 		// TODO: stock T10 techsets by name; replace with a native techset port
 		class donor_table
@@ -73,7 +163,16 @@ namespace zonetool::jup::converter::t10::material
 					{
 						if (!asset.referenced && asset.type == target::ASSET_TYPE_IMAGE)
 						{
-							this->image_owners_.try_emplace(static_cast<const target::GfxImage*>(asset.header)->name.value, zone.db.get());
+							this->image_owners_.try_emplace(bare_hash(static_cast<const target::GfxImage*>(asset.header)->name.value), zone.db.get());
+						}
+
+						if (!asset.referenced && asset.type == target::ASSET_TYPE_GFXWORLD && zone_name == "mp_t10_sm_blitz")
+						{
+							const auto* world = static_cast<const target::GfxWorld*>(asset.header);
+							if (world && world->data && world->data->weather.volumeCount && world->data->volumeLighting && world->data->volumeLighting[0])
+							{
+								this->blitz_pbg_ = world->data->volumeLighting[0];
+							}
 						}
 
 						if (!asset.referenced && asset.type == target::ASSET_TYPE_MATERIAL)
@@ -81,129 +180,86 @@ namespace zonetool::jup::converter::t10::material
 							const auto* material = static_cast<const target::Material*>(asset.header);
 							if (material->unknown10 != target::MATERIAL_UNKNOWN10_DECAL_VOLUME && material->techniqueSet)
 							{
-								t10_materials.try_emplace(material->name.value, material);
+								this->techset_counts_[bare_hash(material->techniqueSet->name.value)]++;
+								t10_materials.try_emplace(bare_hash(material->name.value), material);
 							}
 						}
 					}
 				}
 
-				std::map<std::uint64_t, std::map<std::uint64_t, std::vector<donor>>> votes;
-				db_enum_assets(ASSET_TYPE_MATERIAL, [&](void* header)
-				{
-					const auto* material = static_cast<const Material*>(header);
-					if (is_decal_volume(material) || !material->techniqueSet)
-					{
-						return;
-					}
-
-					auto& slots = this->slot_sets_[material->techniqueSet->name.value];
-					slots.merge(slot_set(material));
-
-					const auto entry = t10_materials.find(material->name.value);
-					if (entry != t10_materials.end())
-					{
-						votes[material->techniqueSet->name.value][entry->second->techniqueSet->name.value].emplace_back(donor{material, entry->second});
-					}
-				});
-
-				for (auto& [techset, targets] : votes)
-				{
-					const auto best = std::ranges::max_element(targets, {}, [](const auto& entry) { return entry.second.size(); });
-					auto donors = best->second;
-					std::ranges::sort(donors, {}, [](const donor& entry) { return entry.control->name.value; });
-					this->donors_.emplace(techset, donors.front());
-				}
-
 				for (const auto& [name, material] : t10_materials)
 				{
-					this->candidates_.emplace_back(material);
+					material_profile prof{};
+					prof.sky = (material->unknownC & target::SURFACE_FLAG_SKY) != 0;
+					prof.world = (material->unknown10 & t10_flag_world) != 0;
+					prof.model = (material->unknown10 & t10_flag_model) != 0;
+					prof.lit = (material->unknown10 & t10_flag_lit) != 0;
+					prof.vblend = (material->unknown10 & t10_flag_vblend) != 0;
+					prof.bucket = draw_bucket(material->unknown18[0], material->unknown18[1]);
+					prof.tex_slots = slot_set(material->unknown30, material->unknown30Count);
+					prof.const_slots = slot_set(material->unknown40, material->unknown40Count);
+					prof.layers = layer_count(prof.tex_slots, prof.const_slots);
+					this->candidates_.emplace_back(donor_candidate{material, std::move(prof)});
 				}
 
+				std::ranges::sort(this->candidates_, {}, [](const donor_candidate& entry) { return entry.material->name.value; });
 				this->materials_ = std::move(t10_materials);
-
-				std::ranges::sort(this->candidates_, {}, [](const target::Material* material) { return material->name.value; });
 			}
 
-			std::optional<donor> find_same_name(const std::uint64_t name) const
+			const target::Material* find_same_name(const std::uint64_t name) const
 			{
-				const auto entry = this->materials_.find(name);
-				if (entry != this->materials_.end())
+				const auto entry = this->materials_.find(bare_hash(name));
+				return entry != this->materials_.end() ? entry->second : nullptr;
+			}
+
+			const target::Material* find_by_techset(const std::uint64_t techset) const
+			{
+				const auto key = bare_hash(techset);
+				for (const auto& candidate : this->candidates_)
 				{
-					return donor{nullptr, entry->second};
+					if (bare_hash(candidate.material->techniqueSet->name.value) == key)
+					{
+						return candidate.material;
+					}
 				}
 
-				return {};
+				return nullptr;
 			}
 
-			std::optional<donor> find_direct(const MaterialTechniqueSet* techset) const
-			{
-				const auto direct = this->donors_.find(techset->name.value);
-				if (direct != this->donors_.end())
-				{
-					return direct->second;
-				}
-
-				return {};
-			}
-
-			const std::vector<const target::Material*>& candidates() const
+			const std::vector<donor_candidate>& candidates() const
 			{
 				return this->candidates_;
 			}
 
-			std::optional<donor> find(const MaterialTechniqueSet* techset) const
+			int techset_count(const std::uint64_t techset) const
 			{
-				const auto direct = this->donors_.find(techset->name.value);
-				if (direct != this->donors_.end())
-				{
-					return direct->second;
-				}
-
-				const auto slots_entry = this->slot_sets_.find(techset->name.value);
-				if (slots_entry == this->slot_sets_.end())
-				{
-					return {};
-				}
-
-				const auto& slots = slots_entry->second;
-				std::optional<donor> best;
-				auto best_score = -1.0;
-				for (const auto& [covered, entry] : this->donors_)
-				{
-					const auto& covered_slots = this->slot_sets_.at(covered);
-					std::vector<unsigned char> common;
-					std::vector<unsigned char> all;
-					std::ranges::set_intersection(slots, covered_slots, std::back_inserter(common));
-					std::ranges::set_union(slots, covered_slots, std::back_inserter(all));
-					const auto score = all.empty() ? 1.0 : static_cast<double>(common.size()) / all.size();
-					if (score > best_score)
-					{
-						best_score = score;
-						best = entry;
-					}
-				}
-
-				return best;
+				const auto entry = this->techset_counts_.find(bare_hash(techset));
+				return entry != this->techset_counts_.end() ? entry->second : 0;
 			}
 
 			bool owns_image(const std::uint64_t name) const
 			{
-				return this->image_owners_.contains(name);
+				return this->image_owners_.contains(bare_hash(name));
 			}
 
 			database* image_owner(const std::uint64_t name) const
 			{
-				const auto entry = this->image_owners_.find(name);
+				const auto entry = this->image_owners_.find(bare_hash(name));
 				return entry != this->image_owners_.end() ? entry->second : nullptr;
+			}
+
+			const target::GfxWorldWeatherVolumeLighting* blitz_pbg() const
+			{
+				return this->blitz_pbg_;
 			}
 
 		private:
 			std::vector<t10_zone> zones_;
 			std::unordered_map<std::uint64_t, database*> image_owners_;
-			std::unordered_map<std::uint64_t, donor> donors_;
-			std::unordered_map<std::uint64_t, std::set<unsigned char>> slot_sets_;
-			std::vector<const target::Material*> candidates_;
+			std::unordered_map<std::uint64_t, int> techset_counts_;
+			std::vector<donor_candidate> candidates_;
 			std::unordered_map<std::uint64_t, const target::Material*> materials_;
+			const target::GfxWorldWeatherVolumeLighting* blitz_pbg_{};
 		};
 
 		const donor_table& donors()
@@ -212,8 +268,24 @@ namespace zonetool::jup::converter::t10::material
 			return table;
 		}
 
+		struct minimap_record
+		{
+			std::uint64_t orig_name;
+			const target::Material* donor;
+			std::uint64_t image_hash;
+			unsigned int contents;
+			unsigned int surface_flags;
+			unsigned char camera_region;
+			unsigned char sort_key;
+			unsigned char unknown16;
+			unsigned char unknown17;
+			unsigned char unknown1D[3];
+		};
+
 		std::set<std::uint64_t> used_techsets;
 		std::map<std::uint64_t, target::GfxImage*> donor_images;
+		std::unordered_set<std::uint64_t> referenced_source_images;
+		std::optional<minimap_record> minimap_info;
 
 		template <typename T>
 		T* name_reference(const std::uint64_t name, utils::memory::allocator& allocator)
@@ -373,17 +445,6 @@ namespace zonetool::jup::converter::t10::material
 			std::memcpy(converted, source_bits.data(), sizeof(vec4_t));
 		}
 
-		std::set<unsigned char> slot_set(const unsigned short* entries, const unsigned char count)
-		{
-			std::set<unsigned char> slots;
-			for (const auto& [slot, index] : read_slots(entries, count).index_of_slot)
-			{
-				slots.emplace(slot);
-			}
-
-			return slots;
-		}
-
 		std::set<unsigned char> converted_slot_set(const unsigned short* entries, const unsigned char count,
 			std::optional<unsigned char>(*convert_slot)(unsigned char))
 		{
@@ -399,71 +460,213 @@ namespace zonetool::jup::converter::t10::material
 			return slots;
 		}
 
-		std::optional<donor> find_slot_match(const Material* asset)
+		material_profile make_jup_profile(const Material* asset)
 		{
-			const auto textures = converted_slot_set(asset->unknown28, asset->unknown18Count, convert_texture_slot);
-			const auto constants = converted_slot_set(asset->unknown38, asset->unknown38Count, convert_constant_slot);
-			if (textures.empty())
+			material_profile prof{};
+			prof.sky = (asset->surfaceFlags & SURFACE_FLAG_SKY) != 0;
+			prof.world = (asset->unknown10 & jup_flag_world) != 0;
+			prof.model = (asset->unknown10 & jup_flag_model) != 0;
+			prof.lit = (asset->unknown10 & jup_flag_lit) != 0;
+			prof.vblend = (asset->unknown10 & jup_flag_vblend) != 0;
+			prof.bucket = draw_bucket(asset->cameraRegion, asset->sortKey);
+			prof.tex_slots = converted_slot_set(asset->unknown28, asset->unknown18Count, convert_texture_slot);
+			prof.const_slots = converted_slot_set(asset->unknown38, asset->unknown38Count, convert_constant_slot);
+			prof.layers = layer_count(prof.tex_slots, prof.const_slots);
+			return prof;
+		}
+
+		bool matches_domain(const material_profile& src, const material_profile& cand, const bool require_bucket)
+		{
+			if (cand.sky != src.sky || cand.world != src.world || cand.model != src.model)
 			{
-				return {};
+				return false;
 			}
 
-			const auto sky = (asset->surfaceFlags & SURFACE_FLAG_SKY) != 0;
-			for (const auto* candidate : donors().candidates())
+			if (src.world && cand.lit != src.lit)
 			{
-				if (((candidate->unknownC & target::SURFACE_FLAG_SKY) != 0) == sky
-					&& slot_set(candidate->unknown30, candidate->unknown30Count) == textures
-					&& slot_set(candidate->unknown40, candidate->unknown40Count) == constants)
+				return false;
+			}
+
+			if (require_bucket && cand.bucket != src.bucket)
+			{
+				return false;
+			}
+
+			return true;
+		}
+
+		int score_candidate(const material_profile& src, const donor_candidate& entry, const donor_table& table)
+		{
+			const auto& cand = entry.profile;
+			auto score = 0;
+
+			if (cand.layers == src.layers)
+			{
+				score += 1000;
+			}
+			else
+			{
+				score -= 200 * std::abs(cand.layers - src.layers);
+			}
+
+			if (src.world && cand.vblend == src.vblend)
+			{
+				score += 200;
+			}
+
+			if (cand.tex_slots == src.tex_slots && cand.const_slots == src.const_slots)
+			{
+				score += 400;
+			}
+
+			auto matched_tex = 0;
+			for (const auto slot : src.tex_slots)
+			{
+				if (cand.tex_slots.contains(slot))
 				{
-					return donor{nullptr, candidate};
+					matched_tex++;
 				}
 			}
 
-			return {};
+			const auto missing_tex = static_cast<int>(src.tex_slots.size()) - matched_tex;
+			auto kept_owned = 0;
+			auto kept_global = 0;
+			const auto* mat = entry.material;
+			for (auto i = 0; mat->unknown30 && i < mat->unknown30Count; i++)
+			{
+				const auto slot = static_cast<unsigned char>(mat->unknown30[i] & 0xFF);
+				if (src.tex_slots.contains(slot))
+				{
+					continue;
+				}
+
+				const auto idx = mat->unknown30[i] >> 8;
+				const auto* img = idx < mat->textureCount ? mat->textureTable[idx] : nullptr;
+				if (img && table.owns_image(img->name.value))
+				{
+					kept_owned++;
+				}
+				else
+				{
+					kept_global++;
+				}
+			}
+
+			auto matched_const = 0;
+			for (const auto slot : src.const_slots)
+			{
+				if (cand.const_slots.contains(slot))
+				{
+					matched_const++;
+				}
+			}
+
+			score += 25 * matched_tex - 30 * missing_tex - 40 * kept_owned - 5 * kept_global;
+			score += 2 * matched_const;
+			score += std::min(table.techset_count(mat->techniqueSet->name.value), 80);
+			return score;
 		}
 
-		std::optional<donor> find_donor(const Material* asset)
+		const target::Material* find_best_in_domain(const material_profile& src, const bool require_bucket)
+		{
+			const auto& table = donors();
+			const target::Material* best{};
+			auto best_score = std::numeric_limits<int>::min();
+
+			for (const auto& entry : table.candidates())
+			{
+				if (!matches_domain(src, entry.profile, require_bucket))
+				{
+					continue;
+				}
+
+				const auto score = score_candidate(src, entry, table);
+				if (score > best_score)
+				{
+					best_score = score;
+					best = entry.material;
+				}
+			}
+
+			return best;
+		}
+
+		const target::Material* find_donor(const Material* asset)
 		{
 			if (!asset->techniqueSet)
 			{
-				return {};
+				return nullptr;
 			}
 
-			if (const auto same = donors().find_same_name(asset->name.value))
+			const auto& table = donors();
+			if (bare_hash(asset->techniqueSet->name.value) == jup_minimap_techset)
 			{
-				return same;
+				if (const auto* minimap = table.find_by_techset(t10_minimap_techset))
+				{
+					return minimap;
+				}
 			}
 
-			if (const auto direct = donors().find_direct(asset->techniqueSet))
+			const auto src = make_jup_profile(asset);
+			if (const auto* same = table.find_same_name(asset->name.value))
 			{
-				return direct;
+				material_profile cand{};
+				cand.sky = (same->unknownC & target::SURFACE_FLAG_SKY) != 0;
+				cand.world = (same->unknown10 & t10_flag_world) != 0;
+				cand.model = (same->unknown10 & t10_flag_model) != 0;
+				cand.lit = (same->unknown10 & t10_flag_lit) != 0;
+				cand.bucket = draw_bucket(same->unknown18[0], same->unknown18[1]);
+				if (matches_domain(src, cand, true))
+				{
+					return same;
+				}
 			}
 
-			if (const auto match = find_slot_match(asset))
+			if (const auto* best = find_best_in_domain(src, true))
 			{
-				return match;
+				return best;
 			}
 
-			return donors().find(asset->techniqueSet);
+			if (const auto* best = find_best_in_domain(src, false))
+			{
+				return best;
+			}
+
+			const target::Material* fallback{};
+			auto best_score = std::numeric_limits<int>::min();
+			for (const auto& entry : table.candidates())
+			{
+				if (entry.profile.sky != src.sky)
+				{
+					continue;
+				}
+
+				const auto score = score_candidate(src, entry, table);
+				if (score > best_score)
+				{
+					best_score = score;
+					fallback = entry.material;
+				}
+			}
+
+			return fallback;
 		}
 
 		void dump_lit(const Material* asset, utils::memory::allocator& allocator)
 		{
 			const auto name = get_asset_name(ASSET_TYPE_MATERIAL, asset);
-			const auto entry = find_donor(asset);
-			if (!entry)
+			const auto* donor_material = find_donor(asset);
+			if (!donor_material)
 			{
 				ZONETOOL_WARNING("material \"%s\" has no T10 donor techset", name.data());
 				return;
 			}
 
-			const auto* donor_material = entry->material;
-
 			target::Material converted;
 			std::memcpy(&converted, donor_material, sizeof(converted));
 			copy_common_fields(asset, converted);
-			converted.techniqueSet = name_reference<target::MaterialTechniqueSet>(donor_material->techniqueSet->name.value, allocator);
-			used_techsets.emplace(donor_material->techniqueSet->name.value);
+			converted.techniqueSet = name_reference<target::MaterialTechniqueSet>(bare_hash(donor_material->techniqueSet->name.value), allocator);
+			used_techsets.emplace(bare_hash(donor_material->techniqueSet->name.value));
 
 			std::map<unsigned char, const GfxImage*> source_textures;
 			for (const auto& [slot, index] : read_slots(asset->unknown28, asset->unknown18Count).index_of_slot)
@@ -475,18 +678,40 @@ namespace zonetool::jup::converter::t10::material
 				}
 			}
 
+			if (asset->techniqueSet && bare_hash(asset->techniqueSet->name.value) == jup_minimap_techset)
+			{
+				const auto it = source_textures.find(0x29);
+				const auto img_hash = (it != source_textures.end() && it->second) ? bare_hash(it->second->name.value) : 0ull;
+				minimap_record rec{};
+				rec.orig_name = bare_hash(asset->name.value);
+				rec.donor = donor_material;
+				rec.image_hash = img_hash;
+				rec.contents = asset->contents;
+				rec.surface_flags = asset->surfaceFlags;
+				rec.camera_region = asset->cameraRegion;
+				rec.sort_key = asset->sortKey;
+				rec.unknown16 = asset->unknown16;
+				rec.unknown17 = asset->unknown17;
+				std::memcpy(rec.unknown1D, asset->unknown1D, sizeof(rec.unknown1D));
+				minimap_info = rec;
+			}
+
 			std::vector<std::uint64_t> images;
 			converted.unknown30 = allocator.allocate_array<unsigned short>(donor_material->unknown30Count);
 			for (auto i = 0; i < donor_material->unknown30Count; i++)
 			{
 				const auto slot = static_cast<unsigned char>(donor_material->unknown30[i] & 0xFF);
 				auto* donor_image = donor_material->textureTable[donor_material->unknown30[i] >> 8];
-				auto image = donor_image ? donor_image->name.value : 0;
+				auto image = donor_image ? bare_hash(donor_image->name.value) : 0ull;
 
 				const auto source = source_textures.find(slot);
 				if (source != source_textures.end())
 				{
-					image = source->second ? source->second->name.value : 0;
+					image = source->second ? bare_hash(source->second->name.value) : 0ull;
+					if (image)
+					{
+						referenced_source_images.emplace(image);
+					}
 				}
 				else if (image)
 				{
@@ -585,6 +810,133 @@ namespace zonetool::jup::converter::t10::material
 		add_csv_row(target::type_to_string(target::ASSET_TYPE_MATERIAL), get_asset_name(ASSET_TYPE_MATERIAL, asset));
 	}
 
+	void dump_missing_jup_images()
+	{
+		std::unordered_set<std::uint64_t> missing;
+		for (const auto hash : referenced_source_images)
+		{
+			if (!gfximage::is_dumped(hash) && !bo6_global_default_images.contains(hash))
+			{
+				missing.emplace(hash);
+			}
+		}
+
+		referenced_source_images.clear();
+		if (missing.empty())
+		{
+			return;
+		}
+
+		const auto initial_count = missing.size();
+		auto resolved = 0u;
+		for (const auto& zone_name : jup_common_zones)
+		{
+			if (missing.empty())
+			{
+				break;
+			}
+
+			const auto path = game_files::find_zone(zone_name);
+			if (!path)
+			{
+				continue;
+			}
+
+			auto db = db_create();
+			db_scope scope(*db);
+			const auto zone = zonetool::jup::load_zone(*path, {}, [](const XAssetType type)
+			{
+				return type == ASSET_TYPE_IMAGE;
+			});
+
+			for (const auto& loaded : zone->assets)
+			{
+				if (loaded.referenced || loaded.type != ASSET_TYPE_IMAGE)
+				{
+					continue;
+				}
+
+				auto* image = static_cast<GfxImage*>(loaded.header);
+				if (missing.erase(bare_hash(image->name.value)))
+				{
+					gfximage::dump(image);
+					resolved++;
+				}
+			}
+		}
+
+		ZONETOOL_INFO("resolved %u of %zu external JUP common images", resolved, initial_count);
+		for (const auto hash : missing)
+		{
+			ZONETOOL_WARNING("external JUP image hash_%016llx was not found in common zones", hash);
+		}
+	}
+
+	void dump_minimap_alias(const std::string& zone_name)
+	{
+		if (!minimap_info)
+		{
+			return;
+		}
+
+		const auto alias_name = "compass_map_" + zone_name;
+		const auto alias_hash = target::xhash(alias_name).value;
+		if (alias_hash == minimap_info->orig_name)
+		{
+			minimap_info.reset();
+			return;
+		}
+
+		utils::memory::allocator allocator;
+		const auto* donor_material = minimap_info->donor;
+		target::Material converted;
+		std::memcpy(&converted, donor_material, sizeof(converted));
+		converted.name.value = alias_hash;
+		converted.unknown8 = convert_contents(minimap_info->contents);
+		converted.unknownC = minimap_info->surface_flags;
+		converted.unknown18[0] = minimap_info->camera_region;
+		converted.unknown18[1] = minimap_info->sort_key;
+		converted.unknown18[2] = minimap_info->unknown16;
+		converted.unknown18[3] = minimap_info->unknown17;
+		std::memcpy(converted.unknown25, minimap_info->unknown1D, sizeof(converted.unknown25));
+		converted.techniqueSet = name_reference<target::MaterialTechniqueSet>(donor_material->techniqueSet->name.value, allocator);
+		converted.textureCount = 1;
+		converted.textureTable = allocator.allocate_array<target::GfxImage*>(1);
+		converted.textureTable[0] = minimap_info->image_hash ? name_reference<target::GfxImage>(minimap_info->image_hash, allocator) : nullptr;
+		converted.unknown30Count = 1;
+		converted.unknown30 = allocator.allocate_array<unsigned short>(1);
+		converted.unknown30[0] = 0x0029;
+		converted.constantCount = 1;
+		converted.constantTable = allocator.allocate_array<vec4_t>(1);
+		converted.constantTable[0][0] = 1.0f;
+		converted.constantTable[0][1] = 1.0f;
+		converted.constantTable[0][2] = 1.0f;
+		converted.constantTable[0][3] = 1.0f;
+		converted.unknown40Count = 1;
+		converted.unknown40 = allocator.allocate_array<unsigned short>(1);
+		converted.unknown40[0] = 0x0035;
+
+		target::material::dump(&converted);
+		add_csv_row(target::type_to_string(target::ASSET_TYPE_MATERIAL), target::get_asset_name(target::ASSET_TYPE_MATERIAL, &converted));
+		minimap_info.reset();
+	}
+
+	const target::GfxWorldWeatherVolumeLighting* stock_pbg_baseline()
+	{
+		return donors().blitz_pbg();
+	}
+
+	void register_donor_image(target::GfxImage* image)
+	{
+		if (image)
+		{
+			if (const auto key = bare_hash(image->name.value))
+			{
+				donor_images.try_emplace(key, image);
+			}
+		}
+	}
+
 	void dump_donor_images()
 	{
 		if (donor_images.empty())
@@ -641,7 +993,7 @@ namespace zonetool::jup::converter::t10::material
 				}
 
 				auto* techset = static_cast<target::MaterialTechniqueSet*>(loaded.header);
-				if (used_techsets.erase(techset->name.value))
+				if (used_techsets.erase(bare_hash(techset->name.value)))
 				{
 					db_scope scope(*techsets.db);
 					target::technique_set::dump(techset);

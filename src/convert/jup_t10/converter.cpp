@@ -153,6 +153,9 @@ namespace zonetool::convert::jup_t10
 			case source::ASSET_TYPE_COMWORLD:
 				target::comworld::dump(header_as<source::ComWorld>(header));
 				break;
+			case source::ASSET_TYPE_IESPROFILE:
+				target::comworld::dump_ies_profile(header_as<source::GfxLightIesProfile>(header));
+				break;
 			case source::ASSET_TYPE_GFXWORLD:
 				target::gfxworld::dump(header_as<source::GfxWorld>(header));
 				break;
@@ -185,7 +188,10 @@ namespace zonetool::convert::jup_t10
 
 			skipped_types.clear();
 			zonetool::jup::converter::t10::netconststrings::dump_t10_level_tables();
+			zonetool::jup::converter::t10::material::dump_missing_jup_images();
+			zonetool::jup::converter::t10::material::dump_minimap_alias(zone_name);
 			zonetool::jup::converter::t10::material::dump_donor_techsets(zone_name);
+			zonetool::jup::converter::t10::gfximage::reset();
 			zonetool::jup::converter::t10::write_csv(zone_name);
 		}
 

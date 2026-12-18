@@ -93,7 +93,8 @@ namespace zonetool::jup::converter::t10::clipmap
 				}
 			}
 
-			result->unknown60[1] = 1.0f;
+			result->unknown60 = 0;
+			result->unknown64 = 1.0f;
 			result->unknown78[0] = 1.0f;
 			result->unknown78[1] = 1.0f;
 			result->unknown84 = 8.0f;

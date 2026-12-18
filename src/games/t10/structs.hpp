@@ -3183,12 +3183,44 @@ namespace zonetool::t10
 	assert_offsetof(GfxTransientProbeData, unknown10Count, 0x80);
 	assert_offsetof(GfxTransientProbeData, unknown30Count, 0xA0);
 
+	struct GfxLightGridZoneBounds
+	{
+		vec3_t min;
+		vec3_t max;
+		unsigned int dim[3];
+		float cellSize;
+	}; assert_sizeof(GfxLightGridZoneBounds, 0x28);
+
+	struct GfxLightGridAtlasTransform
+	{
+		vec3_t translation;
+		unsigned short rotation[9];
+		unsigned short flags;
+	}; assert_sizeof(GfxLightGridAtlasTransform, 0x20);
+
+	struct GfxDataBlobPage
+	{
+		unsigned int type;
+		unsigned int offset;
+		unsigned int stride;
+		unsigned int count;
+	}; assert_sizeof(GfxDataBlobPage, 0x10);
+
 	struct GfxLightGridChunk
 	{
 		DataBlob blob;
 		DataBlob* blobs;
 		unsigned int blobCount;
-		char unknown34[0x44];
+		vec3_t min;
+		vec3_t max;
+		unsigned int dim[3];
+		float cellSize;
+		unsigned int topCount;
+		unsigned int internalCount;
+		unsigned int leafCount;
+		unsigned int probeCount;
+		unsigned int brickCount;
+		char unknown70[0x8];
 		GfxTransientProbeData* probeData;
 	}; assert_sizeof(GfxLightGridChunk, 0x80);
 	assert_offsetof(GfxLightGridChunk, probeData, 0x78);
@@ -11655,14 +11687,24 @@ namespace zonetool::t10
 
 	struct GfxWorldImageBlob
 	{
-		char unknown0[0x60];
+		vec4_t skyScale;
+		vec4_t skyBias;
+		float skySH[8];
+		float skySH2[8];
 		DataBlob blob;
 	}; assert_sizeof(GfxWorldImageBlob, 0x88);
 
 	struct GfxWorldImages
 	{
 		GfxImage* unknown0[5];
-		char unknown28[0x130];
+		vec4_t boundsMin;
+		vec4_t boundsMax;
+		vec4_t gridBounds;
+		vec4_t uvScaleBias[3];
+		vec4_t skyBasis[3];
+		vec4_t skyInvBasis[3];
+		float gridDims[4];
+		char unknownF8[0x60];
 		GfxImage* unknown158[3];
 		unsigned int unknown170Count;
 		char unknown174[0x4];
@@ -12035,7 +12077,8 @@ namespace zonetool::t10
 		char unknown58C[0x4];
 		unsigned char* unknown590;
 		unsigned int* unknown598;
-		char unknown5A0[0xEE];
+		char unknown5A0[0xEC];
+		unsigned short pbgFlags;
 		unsigned char unknown68ECount;
 		char unknown68F[0x1];
 		std::uint64_t* unknown690;
@@ -12087,22 +12130,23 @@ namespace zonetool::t10
 		GfxWorldLight* lights;
 		GfxWorldPrimaryLightCounts primaryLightCounts;
 		GfxWorldCellData cells;
-		char unknown5810[0x4];
-		int unknown5814Count;
-		char unknown5818[0x8];
-		unsigned int* unknown5820;
+		GfxLightmapType lightmapType;
+		int lightmapCount;
+		int lightmapEvBias;
+		char unknown581C[0x4];
+		unsigned int* lightmapTransientIndex;
 		GfxWorldLightset lightset;
 		GfxWorldImages images;
 		int outdoorLookupMatrixCount;
 		char unknown5ADC[0x4];
 		unsigned char* outdoorLookupMatrices;
-		int unknown5AE8Count;
+		int outdoorLookupMatrixCount2;
 		char unknown5AEC[0x4];
-		unsigned char* unknown5AF0;
+		unsigned char* outdoorLookupMatrices2;
 		GfxWorldReflectionProbes reflectionProbes;
-		int unknown5B68Count;
+		int lightingZoneCount;
 		char unknown5B6C[0x4];
-		unsigned char* unknown5B70;
+		Bounds* lightingZoneBounds;
 		char unknown5B78[0x4];
 		int heightfieldCount;
 		char unknown5B80[0x8];
@@ -12150,7 +12194,10 @@ namespace zonetool::t10
 		char unknown66A0[0x18];
 		GfxWorldUnknown66B8 unknown66B8;
 		GfxWorldDecalVolumes decalVolumes;
-		char unknown6720[0x504];
+		GfxLightGridType lightGridType;
+		unsigned char neuralLightGridAvailable;
+		char unknown6722[0x2];
+		GfxLightGridZoneBounds lightGridZones[32];
 		unsigned int transientZoneCount;
 		GfxWorldTransientZone* transientZones[0x7E0];
 		char unknownAB28[0x4];
@@ -18186,13 +18233,14 @@ namespace zonetool::t10
 		XHash name;
 		char unknown8[0x10];
 		vec3_t sunColor;
-		float unknown24;
+		float sunIntensity;
 		float unknown28;
 		vec3_t sunAngles;
 		char unknown38[0x14];
 		float unknown4C;
 		char unknown50[0x10];
-		float unknown60[2];
+		unsigned int unknown60;
+		float unknown64;
 		char unknown68[0x10];
 		float unknown78[2];
 		float unknown80;

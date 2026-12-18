@@ -68,6 +68,8 @@ namespace zonetool::jup::converter::t10::gfximage
 
 	namespace
 	{
+		std::unordered_set<std::uint64_t> dumped_images;
+
 		bool write_stream_part(const std::uint64_t key, const stream_reader& read)
 		{
 			const auto path = filesystem::get_dump_path() + zonetool::xpak::get_entry_name(key);
@@ -142,6 +144,17 @@ namespace zonetool::jup::converter::t10::gfximage
 		}
 
 		target::gfx_image::dump(&converted);
+		dumped_images.emplace(asset->name.value & 0x7FFFFFFFFFFFFFFFull);
 		add_csv_row(target::type_to_string(target::ASSET_TYPE_IMAGE), target::get_asset_name(target::ASSET_TYPE_IMAGE, &converted));
+	}
+
+	bool is_dumped(const std::uint64_t name)
+	{
+		return dumped_images.contains(name & 0x7FFFFFFFFFFFFFFFull);
+	}
+
+	void reset()
+	{
+		dumped_images.clear();
 	}
 }
