@@ -4966,6 +4966,21 @@ namespace zonetool::jup
 		ComLightMeshVertex* vertices;
 	}; assert_sizeof(ComLightMeshes, 0x70);
 
+	struct StreamedPrimaryLightSet
+	{
+		std::uint64_t unknown0;
+		unsigned int lightCount;
+		unsigned int unknownC;
+		std::uint64_t primaryLights;
+		unsigned short minLightIndex;
+		unsigned short maxLightIndex;
+		unsigned int unknown1C;
+		std::uint64_t primaryLightIndices;
+		std::uint64_t lightViewFrustums;
+		ComLightMeshes lightMeshes;
+		Bounds bounds;
+	}; assert_sizeof(StreamedPrimaryLightSet, 0xB8);
+
 	struct ComWorldUnknown18
 	{
 		unsigned int count;

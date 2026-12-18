@@ -158,6 +158,81 @@ namespace zonetool::jup::converter::t10::comworld
 			return key;
 		}
 
+		std::optional<std::string> convert_streamed_light_set(const std::string& data, const std::string& name)
+		{
+			StreamedPrimaryLightSet set{};
+			if (data.size() < sizeof(set))
+			{
+				return {};
+			}
+
+			std::memcpy(&set, data.data(), sizeof(set));
+			const auto lights_bytes = static_cast<std::size_t>(set.lightCount) * sizeof(ComPrimaryLight);
+			if (data.size() < sizeof(set) + lights_bytes)
+			{
+				ZONETOOL_ERROR("comworld \"%s\": streamed primary light set is too small for %u lights", name.data(), set.lightCount);
+				return {};
+			}
+
+			target::StreamedPrimaryLightSet result_set{};
+			result_set.unknown0 = set.unknown0;
+			result_set.primaryLights = set.primaryLights;
+			result_set.primaryLightIndices = set.primaryLightIndices;
+			result_set.lightViewFrustums = set.lightViewFrustums;
+			result_set.lightCount = set.lightCount;
+			std::memcpy(&result_set.lightMeshes, &set.lightMeshes, sizeof(result_set.lightMeshes));
+			std::memcpy(&result_set.bounds, &set.bounds, sizeof(result_set.bounds));
+			result_set.minLightIndex = set.minLightIndex;
+			result_set.maxLightIndex = set.maxLightIndex;
+
+			std::string result(reinterpret_cast<const char*>(&result_set), sizeof(result_set));
+			for (auto i = 0u; i < set.lightCount; i++)
+			{
+				ComPrimaryLight light{};
+				std::memcpy(&light, data.data() + sizeof(set) + i * sizeof(ComPrimaryLight), sizeof(light));
+
+				target::ComPrimaryLight converted{};
+				convert_light(light, converted);
+				std::memcpy(&converted.def, &light.def, sizeof(converted.def));
+				result.append(reinterpret_cast<const char*>(&converted), sizeof(converted));
+			}
+
+			const auto tail_offset = sizeof(set) + lights_bytes;
+			result.append(data.data() + tail_offset, data.size() - tail_offset);
+			if (const auto rem = result.size() & 15)
+			{
+				result.append(16 - rem, '\0');
+			}
+
+			return result;
+		}
+
+		std::optional<std::uint64_t> write_streamed_light_set(const std::uint64_t source_key, const std::string& name)
+		{
+			const auto data = zonetool::jup::xpak::read(source_key);
+			if (!data)
+			{
+				ZONETOOL_ERROR("comworld \"%s\": streamed primary light set %016llX is not on disk", name.data(), source_key);
+				return {};
+			}
+
+			const auto converted = convert_streamed_light_set(*data, name);
+			if (!converted)
+			{
+				return {};
+			}
+
+			const auto key = zonetool::xpak::make_key(*converted);
+			const auto path = filesystem::get_dump_path() + zonetool::xpak::get_entry_name(key);
+			if (!utils::io::write_file(path, *converted))
+			{
+				ZONETOOL_ERROR("comworld \"%s\": cannot write \"%s\"", name.data(), path.data());
+				return {};
+			}
+
+			return key;
+		}
+
 		target::ComWorld* convert(const ComWorld* asset, utils::memory::allocator& allocator)
 		{
 			const auto name = xhash_name(asset->name);
@@ -181,9 +256,56 @@ namespace zonetool::jup::converter::t10::comworld
 				}
 			}
 
-			if (asset->unknown40.assetCount)
+			if (asset->unknown40.assetCount && asset->unknown40.assets)
 			{
-				ZONETOOL_WARNING("comworld \"%s\": %u streamed primary light sets are not converted", name.data(), asset->unknown40.assetCount);
+				const auto set_count = asset->unknown40.assetCount;
+				data->unknown30.loadDefCount = set_count;
+				data->unknown30.loadDefs = allocator.allocate_array<target::GfxShaderLoadDef>(set_count);
+				for (auto i = 0u; i < set_count; i++)
+				{
+					const auto& src_def = asset->unknown40.assets[i];
+					if (src_def.flags & 0x80000000)
+					{
+						if (src_def.data && src_def.size)
+						{
+							const std::string blob(reinterpret_cast<const char*>(src_def.data), src_def.size);
+							if (const auto converted = convert_streamed_light_set(blob, name))
+							{
+								const auto buf = allocator.allocate_array<char>(converted->size());
+								std::memcpy(buf, converted->data(), converted->size());
+								data->unknown30.loadDefs[i].program = buf;
+								data->unknown30.loadDefs[i].programSize = static_cast<unsigned int>(converted->size());
+								data->unknown30.loadDefs[i].flags = static_cast<target::GfxShaderLoadDefFlags>(src_def.flags);
+							}
+						}
+					}
+					else if (const auto set_key = stream_key(src_def))
+					{
+						if (const auto key = write_streamed_light_set(set_key, name))
+						{
+							data->unknown30.loadDefs[i].programSize = static_cast<unsigned int>(*key);
+							data->unknown30.loadDefs[i].flags = static_cast<target::GfxShaderLoadDefFlags>(*key >> 32);
+						}
+					}
+				}
+
+				if (asset->unknown40.unknown8)
+				{
+					const auto size = static_cast<std::size_t>(set_count) * sizeof(SndBankEntry1C);
+					const auto buf = allocator.allocate_array<char>(size);
+					std::memcpy(buf, asset->unknown40.unknown8, size);
+					data->unknown30.unknown8 = buf;
+				}
+
+				data->unknown30.unknown18Count = asset->unknown40.unknown18Count;
+				if (asset->unknown40.unknown18 && asset->unknown40.unknown18Count)
+				{
+					const auto buf = allocator.allocate_array<std::uint64_t>(asset->unknown40.unknown18Count);
+					std::memcpy(buf, asset->unknown40.unknown18, asset->unknown40.unknown18Count * sizeof(std::uint64_t));
+					data->unknown30.unknown18 = buf;
+				}
+
+				std::memcpy(data->unknown30.unknown20, &asset->unknown40.unknown20, sizeof(data->unknown30.unknown20));
 			}
 
 			const auto count = asset->primaryLightCount;

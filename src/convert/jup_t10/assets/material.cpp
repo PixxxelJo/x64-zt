@@ -33,6 +33,17 @@ namespace zonetool::jup::converter::t10::material
 		constexpr std::uint64_t t10_flag_model = 0x20000ull;
 		constexpr std::uint64_t t10_flag_lit = 0x4000ull;
 		constexpr std::uint64_t t10_flag_vblend = 0x2ull;
+		constexpr std::uint64_t default_white_image = 0x4a882744bc523875ull;
+		constexpr std::uint64_t default_black_image = 0x3c29eeff15212c37ull;
+		constexpr std::uint32_t ts_flag_lit = 0x8u;
+		constexpr std::uint32_t ts_flag_alpha_test = 0x20u;
+		constexpr std::uint32_t ts_flag_backface_cull = 0x0C00u;
+		constexpr std::uint32_t ts_flag_extra_features = 0x00017000u;
+
+		bool is_tint_mask_slot(const unsigned char slot)
+		{
+			return slot == 0x57 || slot == 0x65 || slot == 0x73 || slot == 0x81;
+		}
 
 		const std::unordered_set<std::uint64_t> bo6_global_default_images = {
 			0x4a882744bc523875ull,
@@ -130,11 +141,24 @@ namespace zonetool::jup::converter::t10::material
 			bool model;
 			bool lit;
 			bool vblend;
+			bool two_sided;
+			bool alpha_test;
+			std::uint32_t ts_extra;
 			int bucket;
 			int layers;
 			std::set<unsigned char> tex_slots;
 			std::set<unsigned char> const_slots;
 		};
+
+		void apply_techset_flags(material_profile& prof, const std::uint32_t ts_flags)
+		{
+			if (prof.bucket == 0 && !prof.sky && (ts_flags & ts_flag_lit) != 0)
+			{
+				prof.two_sided = (ts_flags & ts_flag_backface_cull) == 0;
+				prof.alpha_test = (ts_flags & ts_flag_alpha_test) != 0;
+				prof.ts_extra = ts_flags & ts_flag_extra_features;
+			}
+		}
 
 		struct donor_candidate
 		{
@@ -158,6 +182,16 @@ namespace zonetool::jup::converter::t10::material
 				std::unordered_map<std::uint64_t, const target::Material*> t10_materials;
 				for (const auto& zone_name : donor_zones)
 				{
+					const auto techsets = load_t10_zone("techsets_" + zone_name);
+					for (const auto& asset : techsets.zone->assets)
+					{
+						if (!asset.referenced && asset.type == target::ASSET_TYPE_TECHNIQUE_SET)
+						{
+							const auto* ts = static_cast<const target::MaterialTechniqueSet*>(asset.header);
+							this->techset_flags_.try_emplace(bare_hash(ts->name.value), static_cast<std::uint32_t>(ts->unknown8));
+						}
+					}
+
 					const auto& zone = this->zones_.emplace_back(load_t10_zone(zone_name));
 					for (const auto& asset : zone.zone->assets)
 					{
@@ -196,6 +230,7 @@ namespace zonetool::jup::converter::t10::material
 					prof.lit = (material->unknown10 & t10_flag_lit) != 0;
 					prof.vblend = (material->unknown10 & t10_flag_vblend) != 0;
 					prof.bucket = draw_bucket(material->unknown18[0], material->unknown18[1]);
+					apply_techset_flags(prof, this->techset_flags(material->techniqueSet->name.value));
 					prof.tex_slots = slot_set(material->unknown30, material->unknown30Count);
 					prof.const_slots = slot_set(material->unknown40, material->unknown40Count);
 					prof.layers = layer_count(prof.tex_slots, prof.const_slots);
@@ -237,6 +272,12 @@ namespace zonetool::jup::converter::t10::material
 				return entry != this->techset_counts_.end() ? entry->second : 0;
 			}
 
+			std::uint32_t techset_flags(const std::uint64_t techset) const
+			{
+				const auto entry = this->techset_flags_.find(bare_hash(techset));
+				return entry != this->techset_flags_.end() ? entry->second : 0u;
+			}
+
 			bool owns_image(const std::uint64_t name) const
 			{
 				return this->image_owners_.contains(bare_hash(name));
@@ -257,6 +298,7 @@ namespace zonetool::jup::converter::t10::material
 			std::vector<t10_zone> zones_;
 			std::unordered_map<std::uint64_t, database*> image_owners_;
 			std::unordered_map<std::uint64_t, int> techset_counts_;
+			std::unordered_map<std::uint64_t, std::uint32_t> techset_flags_;
 			std::vector<donor_candidate> candidates_;
 			std::unordered_map<std::uint64_t, const target::Material*> materials_;
 			const target::GfxWorldWeatherVolumeLighting* blitz_pbg_{};
@@ -469,6 +511,8 @@ namespace zonetool::jup::converter::t10::material
 			prof.lit = (asset->unknown10 & jup_flag_lit) != 0;
 			prof.vblend = (asset->unknown10 & jup_flag_vblend) != 0;
 			prof.bucket = draw_bucket(asset->cameraRegion, asset->sortKey);
+			const auto ts_flags = asset->techniqueSet ? static_cast<std::uint32_t>(asset->techniqueSet->unknown8) : 0u;
+			apply_techset_flags(prof, ts_flags);
 			prof.tex_slots = converted_slot_set(asset->unknown28, asset->unknown18Count, convert_texture_slot);
 			prof.const_slots = converted_slot_set(asset->unknown38, asset->unknown38Count, convert_constant_slot);
 			prof.layers = layer_count(prof.tex_slots, prof.const_slots);
@@ -488,6 +532,12 @@ namespace zonetool::jup::converter::t10::material
 			}
 
 			if (require_bucket && cand.bucket != src.bucket)
+			{
+				return false;
+			}
+
+			if (require_bucket && src.bucket == 0 && !src.sky &&
+				(cand.two_sided != src.two_sided || cand.alpha_test != src.alpha_test))
 			{
 				return false;
 			}
@@ -563,6 +613,10 @@ namespace zonetool::jup::converter::t10::material
 
 			score += 25 * matched_tex - 30 * missing_tex - 40 * kept_owned - 5 * kept_global;
 			score += 2 * matched_const;
+			if (cand.ts_extra != src.ts_extra)
+			{
+				score -= 250;
+			}
 			score += std::min(table.techset_count(mat->techniqueSet->name.value), 80);
 			return score;
 		}
@@ -616,6 +670,7 @@ namespace zonetool::jup::converter::t10::material
 				cand.model = (same->unknown10 & t10_flag_model) != 0;
 				cand.lit = (same->unknown10 & t10_flag_lit) != 0;
 				cand.bucket = draw_bucket(same->unknown18[0], same->unknown18[1]);
+				apply_techset_flags(cand, table.techset_flags(same->techniqueSet->name.value));
 				if (matches_domain(src, cand, true))
 				{
 					return same;
@@ -708,6 +763,10 @@ namespace zonetool::jup::converter::t10::material
 				if (source != source_textures.end())
 				{
 					image = source->second ? bare_hash(source->second->name.value) : 0ull;
+					if (image == default_white_image && is_tint_mask_slot(slot))
+					{
+						image = default_black_image;
+					}
 					if (image)
 					{
 						referenced_source_images.emplace(image);

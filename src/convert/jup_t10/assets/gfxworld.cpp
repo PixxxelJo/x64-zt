@@ -10,6 +10,11 @@
 #include <cmath>
 #include <zlib.h>
 
+#include <formats/xpak.hpp>
+#include <io/filesystem.hpp>
+#include <jup/xpak.hpp>
+#include <utils/io.hpp>
+
 namespace zonetool::jup::converter::t10::gfxworld
 {
 	namespace
@@ -700,19 +705,25 @@ namespace zonetool::jup::converter::t10::gfxworld
 			return result;
 		}
 
-		target::GfxImage** image_references(GfxImage* const* images, const unsigned int count, utils::memory::allocator& allocator)
+		template <typename Target, typename Source>
+		Target** asset_references(Source* const* assets, const unsigned int count, utils::memory::allocator& allocator)
 		{
-			if (!images || !count)
+			if (!assets || !count)
 			{
 				return nullptr;
 			}
 
-			const auto result = allocator.allocate_array<target::GfxImage*>(count);
+			const auto result = allocator.allocate_array<Target*>(count);
 			for (auto i = 0u; i < count; i++)
 			{
-				result[i] = images[i] ? name_reference<target::GfxImage>(images[i]->name.value, allocator) : nullptr;
+				result[i] = assets[i] ? name_reference<Target>(assets[i]->name.value, allocator) : nullptr;
 			}
 			return result;
+		}
+
+		target::GfxImage** image_references(GfxImage* const* images, const unsigned int count, utils::memory::allocator& allocator)
+		{
+			return asset_references<target::GfxImage>(images, count, allocator);
 		}
 
 		unsigned int convert_probe_image_indirection(const unsigned int value)
@@ -801,7 +812,7 @@ namespace zonetool::jup::converter::t10::gfxworld
 			result.unknown5C = 4000.0f; // TODO: stock T10 value (4 of 4 maps)
 			result.unknown60 = 6000.0f;
 			result.unknown64 = 31500.0f;
-			result.unknown68 = 1;
+			result.unknown68 = 0x100;
 
 			if (source.unknown68)
 			{
@@ -822,6 +833,197 @@ namespace zonetool::jup::converter::t10::gfxworld
 			{
 				result.tomes[i] = umbra.tomes[i] ? name_reference<target::GfxUmbraTome>(umbra.tomes[i]->name.value, allocator) : nullptr;
 			}
+		}
+
+		void convert_stream_load_def(const GfxWorldGpuBuffer& source, target::GfxShaderLoadDef& result, const std::string& world_name, utils::memory::allocator& allocator)
+		{
+			if (source.flags & 0x80000000u)
+			{
+				result.program = copy_bytes<char>(source.data, source.size, allocator);
+				result.programSize = source.size;
+				result.flags = static_cast<target::GfxShaderLoadDefFlags>(source.flags);
+				return;
+			}
+
+			const auto key = static_cast<std::uint64_t>(source.size) | (static_cast<std::uint64_t>(source.flags) << 32);
+			if (!key)
+			{
+				return;
+			}
+
+			const auto blob = zonetool::jup::xpak::read(key);
+			if (!blob)
+			{
+				ZONETOOL_WARNING("gfxworld \"%s\": stream tree blob %016llX is not on disk", world_name.data(), key);
+				return;
+			}
+
+			const auto path = filesystem::get_dump_path() + zonetool::xpak::get_entry_name(key);
+			if (!utils::io::write_file(path, *blob))
+			{
+				ZONETOOL_WARNING("gfxworld \"%s\": cannot write stream tree blob \"%s\"", world_name.data(), path.data());
+				return;
+			}
+
+			result.programSize = source.size;
+			result.flags = static_cast<target::GfxShaderLoadDefFlags>(source.flags);
+		}
+
+		std::optional<std::string> convert_stream_tree_grid_blob(const std::string& data, const std::string& world_name)
+		{
+			constexpr std::size_t header_size = 0x70;
+			if (data.size() < header_size)
+			{
+				return {};
+			}
+
+			unsigned int counts[5]{};
+			std::memcpy(counts, data.data() + 0x58, sizeof(counts));
+			const auto prefix_size = header_size + static_cast<std::size_t>(counts[0]) * 0x2C +
+				static_cast<std::size_t>(counts[1]) * 4 + static_cast<std::size_t>(counts[2]) * 4;
+			const auto src_bounds_size = static_cast<std::size_t>(counts[3]) * 12;
+			const auto tail_size = static_cast<std::size_t>(counts[4]) * 2 + static_cast<std::size_t>(counts[3]);
+			if (data.size() < prefix_size + src_bounds_size + tail_size)
+			{
+				ZONETOOL_WARNING("gfxworld \"%s\": stream tree grid blob is too small (%zu bytes)", world_name.data(), data.size());
+				return {};
+			}
+
+			std::string result;
+			result.reserve(((prefix_size + static_cast<std::size_t>(counts[3]) * 24 + tail_size) + 15) & ~std::size_t{15});
+			result.append(data.data(), prefix_size);
+
+			const char zero_half_size[12]{};
+			for (auto i = 0u; i < counts[3]; i++)
+			{
+				result.append(data.data() + prefix_size + static_cast<std::size_t>(i) * 12, 12);
+				result.append(zero_half_size, sizeof(zero_half_size));
+			}
+
+			result.append(data.data() + prefix_size + src_bounds_size, tail_size);
+			if (const auto rem = result.size() & 15)
+			{
+				result.append(16 - rem, '\0');
+			}
+
+			return result;
+		}
+
+		void convert_stream_tree_grid_load_def(const GfxWorldGpuBuffer& source, target::GfxShaderLoadDef& result, const std::string& world_name, utils::memory::allocator& allocator)
+		{
+			if (source.flags & 0x80000000u)
+			{
+				if (!source.data || !source.size)
+				{
+					return;
+				}
+
+				const std::string blob(reinterpret_cast<const char*>(source.data), source.size);
+				if (const auto converted = convert_stream_tree_grid_blob(blob, world_name))
+				{
+					result.program = copy_bytes<char>(converted->data(), converted->size(), allocator);
+					result.programSize = static_cast<unsigned int>(converted->size());
+					result.flags = static_cast<target::GfxShaderLoadDefFlags>(source.flags);
+				}
+				return;
+			}
+
+			const auto source_key = static_cast<std::uint64_t>(source.size) | (static_cast<std::uint64_t>(source.flags) << 32);
+			if (!source_key)
+			{
+				return;
+			}
+
+			const auto blob = zonetool::jup::xpak::read(source_key);
+			if (!blob)
+			{
+				ZONETOOL_WARNING("gfxworld \"%s\": stream tree grid blob %016llX is not on disk", world_name.data(), source_key);
+				return;
+			}
+
+			const auto converted = convert_stream_tree_grid_blob(*blob, world_name);
+			if (!converted)
+			{
+				return;
+			}
+
+			const auto key = zonetool::xpak::make_key(*converted);
+			const auto path = filesystem::get_dump_path() + zonetool::xpak::get_entry_name(key);
+			if (!utils::io::write_file(path, *converted))
+			{
+				ZONETOOL_WARNING("gfxworld \"%s\": cannot write stream tree grid blob \"%s\"", world_name.data(), path.data());
+				return;
+			}
+
+			result.programSize = static_cast<unsigned int>(key);
+			result.flags = static_cast<target::GfxShaderLoadDefFlags>(key >> 32);
+		}
+
+		void convert_shaders(const GfxWorldUnknown23A0& source, target::GfxWorldShaders& result, const std::string& world_name, utils::memory::allocator& allocator)
+		{
+			result.loadDefCount = source.unknown18;
+			if (source.unknown0 && source.unknown18)
+			{
+				result.loadDefs = allocator.allocate_array<target::GfxWorldShaderLoadDef>(source.unknown18);
+				for (auto i = 0u; i < source.unknown18; i++)
+				{
+					const auto& src_def = source.unknown0[i];
+					auto& dst_def = result.loadDefs[i];
+					convert_stream_load_def(src_def.unknown0, dst_def.loadDef, world_name, allocator);
+					const auto count10 = static_cast<std::size_t>(src_def.unknown1C) + src_def.unknown1E;
+					dst_def.unknown10 = copy_bytes<unsigned char>(src_def.unknown10, count10 * 8, allocator);
+					std::memcpy(dst_def.unknown18, src_def.unknown18, sizeof(dst_def.unknown18));
+					dst_def.unknown1CCount = src_def.unknown1C;
+					dst_def.unknown1ECount = src_def.unknown1E;
+					std::memcpy(dst_def.unknown20, src_def.unknown20, sizeof(dst_def.unknown20));
+				}
+			}
+
+			result.materialCount = source.unknown1C;
+			result.materials = asset_references<target::Material>(source.unknown8, source.unknown1C, allocator);
+			result.imageCount = source.unknown20;
+			result.images = image_references(source.unknown10, source.unknown20, allocator);
+			std::memcpy(result.unknown24, source.unknown24, sizeof(result.unknown24));
+
+			convert_stream_load_def(source.unknown28.unknown0, result.loadDef, world_name, allocator);
+			const auto count38 = static_cast<std::size_t>(source.unknown28.unknown18) + source.unknown28.unknown1A;
+			result.unknown38 = copy_bytes<unsigned char>(source.unknown28.unknown10, count38 * 8, allocator);
+			result.unknown40Count = source.unknown28.unknown18;
+			result.unknown42Count = source.unknown28.unknown1A;
+			std::memcpy(result.unknown44, source.unknown28.unknown1C, sizeof(source.unknown28.unknown1C));
+			std::memcpy(result.unknown44 + sizeof(source.unknown28.unknown1C), source.unknown48, sizeof(source.unknown48));
+		}
+
+		void convert_model_resources(const GfxWorldUnknown2408& source, target::GfxWorldModelResources& result, const std::string& world_name, utils::memory::allocator& allocator)
+		{
+			result.loadDefCount = source.unknown44;
+			if (source.unknown0 && source.unknown44)
+			{
+				result.loadDefs = allocator.allocate_array<target::GfxShaderLoadDef>(source.unknown44);
+				for (auto i = 0u; i < source.unknown44; i++)
+				{
+					convert_stream_tree_grid_load_def(source.unknown0[i], result.loadDefs[i], world_name, allocator);
+				}
+			}
+
+			result.materialCount = source.unknown4C;
+			result.materials = asset_references<target::Material>(source.unknown8, source.unknown4C, allocator);
+			result.imageCount = source.unknown50;
+			result.images = image_references(source.unknown10, source.unknown50, allocator);
+			result.modelCount = source.unknown54;
+			if (source.unknown18 && source.unknown54)
+			{
+				result.models = allocator.allocate_array<target::XModel*>(source.unknown54);
+				for (auto i = 0u; i < source.unknown54; i++)
+				{
+					result.models[i] = source.unknown18[i] ? xmodel::reference(source.unknown18[i], allocator) : nullptr;
+				}
+			}
+			result.unknown58Count = source.unknown58;
+			result.unknown20 = copy_bytes<unsigned short>(source.unknown20, source.unknown58 * sizeof(unsigned short), allocator);
+			std::memcpy(result.unknown28, source.unknown28, sizeof(result.unknown28));
+			std::memcpy(result.unknown48, source.unknown48, sizeof(result.unknown48));
+			std::memcpy(result.unknown5C, source.unknown5C, sizeof(result.unknown5C));
 		}
 
 		unsigned int leading_opaque_material_count(const GfxSModelSurfMatIndirection* surfaces, const unsigned int surface_count, const unsigned int material_count)
@@ -1111,6 +1313,11 @@ namespace zonetool::jup::converter::t10::gfxworld
 			convert_reflection_probes(asset->reflectionProbes, data->reflectionProbes, allocator);
 			convert_dpvs_counts(asset->dpvs, *data);
 			convert_umbra(asset->umbra, data->umbra, allocator);
+
+			const auto world_name = xhash_name(asset->name);
+			convert_shaders(asset->unknown1400, data->shaders, world_name, allocator);
+			convert_model_resources(asset->unknown1468, data->unknown6560, world_name, allocator);
+			convert_model_resources(asset->unknown14C8, data->unknown65C0, world_name, allocator);
 
 			data->weather.volumeCount = 1;
 			data->weather.volumes = allocator.allocate_array<target::GfxWorldWeatherVolume>(1);

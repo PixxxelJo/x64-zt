@@ -15,6 +15,50 @@ namespace zonetool::jup::converter::t10
 	{
 		std::vector<std::string> csv_rows;
 		std::filesystem::path target_folder;
+
+		int csv_type_tier(const std::string_view type)
+		{
+			if (type == "image" || type == "rawfile" || type == "stringtable" || type == "keyvaluepairs" ||
+				type == "netconststrings" || type == "xanimcurve" || type == "fogspline" || type == "iesprofile" ||
+				type == "lightstate" || type == "xmodelsurfs" || type == "xmodeldetailcollision" ||
+				type == "physicsfxshape" || type == "physicssfxeventasset" || type == "decalvolumemask" ||
+				type == "gfxumbratome" || type == "edgelist" || type == "collisiontile" || type == "techset")
+			{
+				return 0;
+			}
+			if (type == "lightdef" || type == "decalvolumematerial" || type == "physicsasset")
+			{
+				return 1;
+			}
+			if (type == "material")
+			{
+				return 2;
+			}
+			if (type == "xmodel" || type == "scriptbrushmodel")
+			{
+				return 3;
+			}
+			if (type == "glass_map" || type == "com_map" || type == "fx_map_trzone" || type == "gfx_map_trzone" ||
+				type == "map_ents_trzone" || type == "dynentitylist" || type == "map_game_objects" ||
+				type == "map_fx_objects")
+			{
+				return 4;
+			}
+			if (type == "gfx_map" || type == "fx_map" || type == "map_ents")
+			{
+				return 5;
+			}
+			if (type == "col_map")
+			{
+				return 6;
+			}
+			if (type == "streaminginfo")
+			{
+				return 7;
+			}
+
+			return 8;
+		}
 	}
 
 	const std::filesystem::path& t10_folder()
@@ -59,6 +103,17 @@ namespace zonetool::jup::converter::t10
 		{
 			return;
 		}
+
+		std::ranges::stable_sort(csv_rows, [](const std::string& a, const std::string& b)
+		{
+			const auto type_of = [](const std::string& row) -> std::string_view
+			{
+				const auto comma = row.find(',');
+				return comma == std::string::npos ? std::string_view(row) : std::string_view(row).substr(0, comma);
+			};
+
+			return csv_type_tier(type_of(a)) < csv_type_tier(type_of(b));
+		});
 
 		std::string text;
 		for (const auto& row : csv_rows)

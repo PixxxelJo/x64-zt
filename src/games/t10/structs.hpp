@@ -5421,6 +5421,21 @@ namespace zonetool::t10
 		ComLightMeshVertex* vertices;
 	}; assert_sizeof(ComLightMeshes, 0x70);
 
+	struct StreamedPrimaryLightSet
+	{
+		std::uint64_t unknown0;
+		std::uint64_t primaryLights;
+		std::uint64_t primaryLightIndices;
+		std::uint64_t lightViewFrustums;
+		unsigned int lightCount;
+		unsigned int unknown24;
+		ComLightMeshes lightMeshes;
+		Bounds bounds;
+		unsigned short minLightIndex;
+		unsigned short maxLightIndex;
+		unsigned int unknownB4;
+	}; assert_sizeof(StreamedPrimaryLightSet, 0xB8);
+
 	struct ComWorld;
 
 	struct ComWorldUnknown18
