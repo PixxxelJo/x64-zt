@@ -281,6 +281,428 @@ namespace zonetool::h1
 				position[2] = static_cast<int>(key & 0xFFFF);
 			}
 
+			std::uint64_t sight_bucket_key(const int x, const int y, const int z)
+			{
+				return (static_cast<std::uint64_t>(x + 0x8000) << 32) | (static_cast<std::uint64_t>(y + 0x8000) << 16) | static_cast<std::uint64_t>(z + 0x8000);
+			}
+
+			void sight_bucket_range(const world_sight& sight, const float* mins, const float* maxs, int* low, int* high)
+			{
+				for (auto axis = 0; axis < 3; axis++)
+				{
+					const auto bounds_low = sight.bounds_min[axis] - 128.0f;
+					const auto bounds_high = sight.bounds_max[axis] + 128.0f;
+					low[axis] = static_cast<int>(std::floor(std::clamp(mins[axis], bounds_low, bounds_high) / 128.0f));
+					high[axis] = static_cast<int>(std::floor(std::clamp(maxs[axis], bounds_low, bounds_high) / 128.0f));
+				}
+			}
+
+			void add_to_buckets(const world_sight& sight, std::unordered_map<std::uint64_t, std::vector<unsigned int>>& buckets,
+				const float* mins, const float* maxs, const unsigned int index)
+			{
+				int low[3], high[3];
+				sight_bucket_range(sight, mins, maxs, low, high);
+				for (auto z = low[2]; z <= high[2]; z++)
+				{
+					for (auto y = low[1]; y <= high[1]; y++)
+					{
+						for (auto x = low[0]; x <= high[0]; x++)
+						{
+							buckets[sight_bucket_key(x, y, z)].push_back(index);
+						}
+					}
+				}
+			}
+
+			std::vector<unsigned int> bucket_candidates(const world_sight& sight, const std::unordered_map<std::uint64_t, std::vector<unsigned int>>& buckets,
+				const float* start, const float* end)
+			{
+				float mins[3], maxs[3];
+				for (auto axis = 0; axis < 3; axis++)
+				{
+					mins[axis] = std::min(start[axis], end[axis]);
+					maxs[axis] = std::max(start[axis], end[axis]);
+				}
+
+				int low[3], high[3];
+				sight_bucket_range(sight, mins, maxs, low, high);
+
+				std::vector<unsigned int> candidates;
+				for (auto z = low[2]; z <= high[2]; z++)
+				{
+					for (auto y = low[1]; y <= high[1]; y++)
+					{
+						for (auto x = low[0]; x <= high[0]; x++)
+						{
+							const auto bucket = buckets.find(sight_bucket_key(x, y, z));
+							if (bucket != buckets.end())
+							{
+								candidates.insert(candidates.end(), bucket->second.begin(), bucket->second.end());
+							}
+						}
+					}
+				}
+
+				std::sort(candidates.begin(), candidates.end());
+				candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+				return candidates;
+			}
+
+			void mark_leaf_brushes(const ClipInfo& info, const int root, std::vector<bool>& visited, std::vector<bool>& marked)
+			{
+				const auto& tree = info.bCollisionTree;
+				std::vector<int> stack{root};
+				while (!stack.empty())
+				{
+					const auto index = stack.back();
+					stack.pop_back();
+					if (index < 0 || static_cast<unsigned int>(index) >= tree.leafbrushNodesCount || visited[index])
+					{
+						continue;
+					}
+					visited[index] = true;
+
+					const auto& node = tree.leafbrushNodes[index];
+					if (node.leafBrushCount > 0)
+					{
+						for (auto i = 0; node.data.leaf.brushes && i < node.leafBrushCount; i++)
+						{
+							if (node.data.leaf.brushes[i] < marked.size())
+							{
+								marked[node.data.leaf.brushes[i]] = true;
+							}
+						}
+						continue;
+					}
+
+					if (node.leafBrushCount < 0)
+					{
+						stack.push_back(index + 1);
+					}
+					stack.push_back(index + node.data.children.childOffset[0]);
+					stack.push_back(index + node.data.children.childOffset[1]);
+				}
+			}
+
+			void mark_tree_partitions(const ClipInfo& info, const unsigned int root, std::vector<bool>& visited, std::vector<bool>& marked)
+			{
+				const auto& tree = info.pCollisionTree;
+				std::vector<int> stack{static_cast<int>(root)};
+				while (!stack.empty())
+				{
+					const auto index = stack.back();
+					stack.pop_back();
+					if (index < 0 || index >= tree.aabbTreeCount || visited[index])
+					{
+						continue;
+					}
+					visited[index] = true;
+
+					const auto& node = tree.aabbTrees[index];
+					if (!node.childCount)
+					{
+						if (node.u.partitionIndex >= 0 && node.u.partitionIndex < info.pCollisionData.partitionCount)
+						{
+							marked[node.u.partitionIndex] = true;
+						}
+						continue;
+					}
+
+					for (auto child = 0; child < node.childCount; child++)
+					{
+						stack.push_back(node.u.firstChildIndex + child);
+					}
+				}
+			}
+
+			world_sight build_world_sight(const clipMap_t* clip, const float* bounds_min, const float* bounds_max)
+			{
+				world_sight sight;
+				std::memcpy(sight.bounds_min, bounds_min, sizeof(sight.bounds_min));
+				std::memcpy(sight.bounds_max, bounds_max, sizeof(sight.bounds_max));
+				if (!clip || !clip->leafs)
+				{
+					return sight;
+				}
+
+				const auto& info = clip->info;
+				const auto blocking = CONTENTS_SOLID | CONTENTS_CLIPSHOT; // sub_6D7E40
+
+				std::vector<bool> world_brushes(info.bCollisionData.numBrushes, false);
+				std::vector<bool> world_partitions(static_cast<std::size_t>(std::max(info.pCollisionData.partitionCount, 0)), false);
+				std::vector<bool> visited_nodes(info.bCollisionTree.leafbrushNodesCount, false);
+				std::vector<bool> visited_trees(static_cast<std::size_t>(std::max(info.pCollisionTree.aabbTreeCount, 0)), false);
+				for (auto i = 0u; i < clip->numLeafs; i++)
+				{
+					const auto& leaf = clip->leafs[i];
+					if ((leaf.brushContents & blocking) && info.bCollisionTree.leafbrushNodes)
+					{
+						mark_leaf_brushes(info, leaf.leafBrushNode, visited_nodes, world_brushes);
+					}
+
+					for (auto k = 0u; (leaf.terrainContents & blocking) && info.pCollisionTree.aabbTrees && k < leaf.collAabbCount; k++)
+					{
+						const auto root = leaf.firstCollAabbIndex + k;
+						if (root >= static_cast<unsigned int>(info.pCollisionTree.aabbTreeCount))
+						{
+							continue;
+						}
+
+						const auto material = info.pCollisionTree.aabbTrees[root].materialIndex;
+						if (material < info.numMaterials && (info.materials[material].contents & blocking))
+						{
+							mark_tree_partitions(info, root, visited_trees, world_partitions);
+						}
+					}
+				}
+
+				const auto& brushes = info.bCollisionData;
+				for (auto b = 0u; brushes.brushes && brushes.brushBounds && brushes.brushContents && b < brushes.numBrushes; b++)
+				{
+					if (!world_brushes[b] || !(brushes.brushContents[b] & blocking))
+					{
+						continue;
+					}
+
+					const auto& bounds = brushes.brushBounds[b];
+					sight_brush brush{};
+					for (auto axis = 0; axis < 3; axis++)
+					{
+						brush.mins[axis] = bounds.midPoint[axis] - bounds.halfSize[axis];
+						brush.maxs[axis] = bounds.midPoint[axis] + bounds.halfSize[axis];
+
+						std::array<float, 4> low_plane{}, high_plane{};
+						low_plane[axis] = -1.0f;
+						low_plane[3] = -brush.mins[axis];
+						high_plane[axis] = 1.0f;
+						high_plane[3] = brush.maxs[axis];
+						brush.planes.push_back(low_plane);
+						brush.planes.push_back(high_plane);
+					}
+
+					const auto& source = brushes.brushes[b];
+					for (auto i = 0; source.sides && i < source.numsides; i++)
+					{
+						if (source.sides[i].planeIndex < static_cast<unsigned int>(info.planeCount))
+						{
+							const auto& plane = info.planes[source.sides[i].planeIndex];
+							brush.planes.push_back({plane.normal[0], plane.normal[1], plane.normal[2], plane.dist});
+						}
+					}
+
+					add_to_buckets(sight, sight.brush_buckets, brush.mins, brush.maxs, static_cast<unsigned int>(sight.brushes.size()));
+					sight.brushes.emplace_back(std::move(brush));
+				}
+
+				const auto& patches = info.pCollisionData;
+				for (auto p = 0; patches.partitions && patches.triIndices && patches.verts && p < patches.partitionCount; p++)
+				{
+					if (!world_partitions[p])
+					{
+						continue;
+					}
+
+					const auto& partition = patches.partitions[p];
+					const auto vert_base = 1024u * partition.firstVertSegment;
+					for (auto t = partition.firstTri; t < partition.firstTri + partition.triCount && t < patches.triCount; t++)
+					{
+						sight_triangle triangle{};
+						auto valid = true;
+						for (auto corner = 0; corner < 3 && valid; corner++)
+						{
+							const auto index = vert_base + patches.triIndices[t * 3 + corner];
+							valid = index < patches.vertCount;
+							if (valid)
+							{
+								std::memcpy(triangle.verts[corner], patches.verts[index], sizeof(triangle.verts[corner]));
+							}
+						}
+
+						if (!valid)
+						{
+							continue;
+						}
+
+						const auto& v = triangle.verts;
+						const float edge1[3] = {v[1][0] - v[0][0], v[1][1] - v[0][1], v[1][2] - v[0][2]};
+						const float edge2[3] = {v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2]};
+						triangle.normal[0] = edge2[1] * edge1[2] - edge2[2] * edge1[1]; // front side, CM_TracePointThroughTriangle
+						triangle.normal[1] = edge2[2] * edge1[0] - edge2[0] * edge1[2];
+						triangle.normal[2] = edge2[0] * edge1[1] - edge2[1] * edge1[0];
+						if (triangle.normal[0] == 0.0f && triangle.normal[1] == 0.0f && triangle.normal[2] == 0.0f)
+						{
+							continue;
+						}
+
+						for (auto axis = 0; axis < 3; axis++)
+						{
+							triangle.mins[axis] = std::min({v[0][axis], v[1][axis], v[2][axis]});
+							triangle.maxs[axis] = std::max({v[0][axis], v[1][axis], v[2][axis]});
+						}
+
+						add_to_buckets(sight, sight.triangle_buckets, triangle.mins, triangle.maxs, static_cast<unsigned int>(sight.triangles.size()));
+						sight.triangles.emplace_back(triangle);
+					}
+				}
+
+				ZONETOOL_INFO("clipMap \"%s\": light grid sight uses %zu brushes and %zu terrain triangles", clip->name, sight.brushes.size(), sight.triangles.size());
+				return sight;
+			}
+
+			bool segment_hits_triangle(const sight_triangle& triangle, const float* start, const float* direction, float* fraction)
+			{
+				const auto& v = triangle.verts;
+				const float edge1[3] = {v[1][0] - v[0][0], v[1][1] - v[0][1], v[1][2] - v[0][2]};
+				const float edge2[3] = {v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2]};
+				const float p[3] = {direction[1] * edge2[2] - direction[2] * edge2[1], direction[2] * edge2[0] - direction[0] * edge2[2], direction[0] * edge2[1] - direction[1] * edge2[0]};
+				const auto determinant = edge1[0] * p[0] + edge1[1] * p[1] + edge1[2] * p[2];
+				if (std::fabs(determinant) < 1e-8f)
+				{
+					return false;
+				}
+
+				const auto inverse = 1.0f / determinant;
+				const float offset[3] = {start[0] - v[0][0], start[1] - v[0][1], start[2] - v[0][2]};
+				const auto u = (offset[0] * p[0] + offset[1] * p[1] + offset[2] * p[2]) * inverse;
+				if (u < 0.0f || u > 1.0f)
+				{
+					return false;
+				}
+
+				const float q[3] = {offset[1] * edge1[2] - offset[2] * edge1[1], offset[2] * edge1[0] - offset[0] * edge1[2], offset[0] * edge1[1] - offset[1] * edge1[0]};
+				const auto w = (direction[0] * q[0] + direction[1] * q[1] + direction[2] * q[2]) * inverse;
+				if (w < 0.0f || u + w > 1.0f)
+				{
+					return false;
+				}
+
+				*fraction = (edge2[0] * q[0] + edge2[1] * q[1] + edge2[2] * q[2]) * inverse;
+				return *fraction >= 0.0f && *fraction <= 1.0f;
+			}
+
+			bool segment_brush_fractions(const sight_brush& brush, const float* start, const float* end, float* enter, float* exit)
+			{
+				*enter = -FLT_MAX;
+				*exit = FLT_MAX;
+				for (const auto& plane : brush.planes)
+				{
+					const auto start_distance = plane[0] * start[0] + plane[1] * start[1] + plane[2] * start[2] - plane[3];
+					const auto end_distance = plane[0] * end[0] + plane[1] * end[1] + plane[2] * end[2] - plane[3];
+					if (start_distance > 0.0f && end_distance > 0.0f)
+					{
+						return false;
+					}
+
+					if (start_distance <= 0.0f && end_distance <= 0.0f)
+					{
+						continue;
+					}
+
+					const auto fraction = start_distance / (start_distance - end_distance);
+					if (start_distance > 0.0f)
+					{
+						*enter = std::max(*enter, fraction);
+					}
+					else
+					{
+						*exit = std::min(*exit, fraction);
+					}
+				}
+				return *enter <= *exit;
+			}
+
+			bool sight_blocked(const world_sight& sight, const float* start, const float* end)
+			{
+				const float delta[3] = {end[0] - start[0], end[1] - start[1], end[2] - start[2]};
+				for (const auto index : bucket_candidates(sight, sight.brush_buckets, start, end))
+				{
+					auto enter = 0.0f, exit = 0.0f;
+					if (segment_brush_fractions(sight.brushes[index], start, end, &enter, &exit))
+					{
+						return true;
+					}
+				}
+
+				for (const auto index : bucket_candidates(sight, sight.triangle_buckets, start, end))
+				{
+					const auto& triangle = sight.triangles[index];
+					auto fraction = 0.0f;
+					if (triangle.normal[0] * delta[0] + triangle.normal[1] * delta[1] + triangle.normal[2] * delta[2] < 0.0f
+						&& segment_hits_triangle(triangle, start, delta, &fraction))
+					{
+						return true;
+					}
+				}
+				return false;
+			}
+
+			bool nearest_hit_is_back_side(const world_sight& sight, const float* position, int* hit_axis, float* hit_sign, float* hit_distance)
+			{
+				*hit_distance = FLT_MAX;
+				auto back_side = false;
+				for (auto axis = 0; axis < 3; axis++)
+				{
+					for (const auto sign : {1.0f, -1.0f})
+					{
+						float delta[3]{};
+						delta[axis] = sign * 64.0f;
+						const float end[3] = {position[0] + delta[0], position[1] + delta[1], position[2] + delta[2]};
+
+						for (const auto index : bucket_candidates(sight, sight.triangle_buckets, position, end))
+						{
+							const auto& triangle = sight.triangles[index];
+							auto fraction = 0.0f;
+							if (segment_hits_triangle(triangle, position, delta, &fraction) && fraction * 64.0f > 0.01f && fraction * 64.0f < *hit_distance)
+							{
+								*hit_distance = fraction * 64.0f;
+								*hit_axis = axis;
+								*hit_sign = sign;
+								back_side = triangle.normal[axis] * sign > 0.0f;
+							}
+						}
+
+						for (const auto index : bucket_candidates(sight, sight.brush_buckets, position, end))
+						{
+							auto enter = 0.0f, exit = 0.0f;
+							if (!segment_brush_fractions(sight.brushes[index], position, end, &enter, &exit))
+							{
+								continue;
+							}
+
+							const auto inside = enter <= 0.0f;
+							const auto distance = (inside ? std::min(exit, 1.0f) : enter) * 64.0f;
+							if (distance > 0.01f && distance < *hit_distance)
+							{
+								*hit_distance = distance;
+								*hit_axis = axis;
+								*hit_sign = sign;
+								back_side = inside;
+							}
+						}
+					}
+				}
+				return back_side;
+			}
+
+			bool move_out_of_geometry(const world_sight& sight, const float* position, float* out)
+			{
+				std::memcpy(out, position, sizeof(float) * 3);
+				for (auto step = 0; step < 4; step++)
+				{
+					auto axis = 0;
+					auto sign = 0.0f;
+					auto distance = 0.0f;
+					if (!nearest_hit_is_back_side(sight, out, &axis, &sign, &distance))
+					{
+						return step > 0;
+					}
+					out[axis] += sign * (distance + 1.0f);
+				}
+
+				std::memcpy(out, position, sizeof(float) * 3);
+				return false;
+			}
+
 			void convert_probe_volume_h1(GfxWorld* asset, zonetool::iw7::GfxWorld* new_asset, utils::memory::allocator& allocator)
 			{
 				constexpr float sh_scale = 1.0f;
@@ -320,6 +742,7 @@ namespace zonetool::h1
 
 				using probe_sh = std::array<float, 28>;
 				std::unordered_map<std::uint64_t, probe_sh> grid_samples;
+				std::unordered_set<std::uint64_t> traced_cells;
 
 				const auto& src_grid = asset->lightGrid;
 				const auto& src_tree = src_grid.tree[0];
@@ -410,6 +833,10 @@ namespace zonetool::h1
 								auto cell = *entry;
 								cell[27] = (res.light_index >= 1 && res.light_index <= asset->lastSunPrimaryLightIndex) ? 1.0f : 0.0f;
 								grid_samples[lg_key(x, y, z)] = cell;
+								if (res.trace_lo || res.trace_hi)
+								{
+									traced_cells.insert(lg_key(x, y, z));
+								}
 							}
 						}
 					}
@@ -421,8 +848,23 @@ namespace zonetool::h1
 
 				ZONETOOL_INFO("GfxWorld \"%s\": %zu H1 lightGrid cells decoded for probe volume", asset->name, grid_samples.size());
 
-				const auto sample = [&](const float* position, float* out_sh)
+				float world_min[3], world_max[3];
+				for (auto axis = 0; axis < 3; axis++)
 				{
+					world_min[axis] = asset->bounds.midPoint[axis] - asset->bounds.halfSize[axis];
+					world_max[axis] = asset->bounds.midPoint[axis] + asset->bounds.halfSize[axis];
+				}
+				const auto sight = build_world_sight(db_find_x_asset_header_safe(ASSET_TYPE_CLIPMAP, asset->name).clipMap, world_min, world_max);
+
+				unsigned int moved_samples = 0;
+				unsigned int blocked_samples = 0;
+				const auto sample_from = [&](const float* sample_position, const bool move_out, float* out_sh)
+				{
+					float position[3];
+					std::memcpy(position, sample_position, sizeof(position));
+					const auto moved = move_out && move_out_of_geometry(sight, sample_position, position);
+					moved_samples += moved ? 1 : 0;
+
 					const auto x = static_cast<int>(std::floor(position[0] / 32.0f)) + 4096;
 					const auto y = static_cast<int>(std::floor(position[1] / 32.0f)) + 4096;
 					const auto z = static_cast<int>(std::floor(position[2] / 64.0f)) + 2048;
@@ -434,8 +876,11 @@ namespace zonetool::h1
 						position[2] / 64.0f - std::floor(position[2] / 64.0f),
 					};
 
-					float blended[28]{};
-					auto total_weight = 0.0f;
+					const probe_sh* corner_cells[8]{};
+					float corner_weights[8]{};
+					bool corner_visible[8]{};
+					auto any_visible = false;
+					auto any_blocked = false;
 					for (auto corner = 0; corner < 8; corner++)
 					{
 						const int offset[3] = {corner & 1, (corner >> 1) & 1, (corner >> 2) & 1};
@@ -444,7 +889,8 @@ namespace zonetool::h1
 							continue;
 						}
 
-						const auto found = grid_samples.find(lg_key(x + offset[0], y + offset[1], z + offset[2]));
+						const auto key = lg_key(x + offset[0], y + offset[1], z + offset[2]);
+						const auto found = grid_samples.find(key);
 						if (found == grid_samples.end())
 						{
 							continue;
@@ -456,15 +902,43 @@ namespace zonetool::h1
 							weight *= offset[axis] ? fraction[axis] : 1.0f - fraction[axis];
 						}
 
+						const float corner_position[3] =
+						{
+							static_cast<float>(x + offset[0] - 4096) * 32.0f,
+							static_cast<float>(y + offset[1] - 4096) * 32.0f,
+							static_cast<float>(z + offset[2] - 2048) * 64.0f,
+						};
+						const float direction[3] = {position[0] - corner_position[0], position[1] - corner_position[1], position[2] - corner_position[2]};
+						const auto length = std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
+						const auto nudge = length > 0.0f ? 0.01f / length : 0.0f;
+						const float nudged[3] = {corner_position[0] + direction[0] * nudge, corner_position[1] + direction[1] * nudge, corner_position[2] + direction[2] * nudge};
+
+						corner_cells[corner] = &found->second;
+						corner_weights[corner] = weight;
+						corner_visible[corner] = !moved || !traced_cells.contains(key) || !sight_blocked(sight, position, nudged); // R_LightgridLookup (0x6D8120)
+						any_visible |= corner_visible[corner];
+						any_blocked |= !corner_visible[corner];
+					}
+
+					float blended[28]{};
+					auto total_weight = 0.0f;
+					for (auto corner = 0; corner < 8; corner++)
+					{
+						if (!corner_cells[corner] || (any_visible && !corner_visible[corner]))
+						{
+							continue;
+						}
+
 						for (auto k = 0; k < 28; k++)
 						{
-							blended[k] += found->second[k] * weight;
+							blended[k] += (*corner_cells[corner])[k] * corner_weights[corner];
 						}
-						total_weight += weight;
+						total_weight += corner_weights[corner];
 					}
 
 					if (total_weight > 0.0f)
 					{
+						blocked_samples += any_visible && any_blocked ? 1 : 0;
 						for (auto k = 0; k < 28; k++)
 						{
 							out_sh[k] = blended[k] / total_weight;
@@ -508,6 +982,14 @@ namespace zonetool::h1
 					}
 
 					std::memcpy(out_sh, fallback_sh, sizeof(float) * 28);
+				};
+				const auto sample = [&](const float* position, float* out_sh)
+				{
+					sample_from(position, false, out_sh);
+				};
+				const auto sample_probe = [&](const float* position, float* out_sh)
+				{
+					sample_from(position, true, out_sh);
 				};
 
 				lightgrid_probes::build_params params{};
@@ -596,7 +1078,9 @@ namespace zonetool::h1
 				}
 
 				const auto build_start = std::chrono::steady_clock::now();
-				auto volume = lightgrid_probes::build(params, sample, sh_scale);
+				auto volume = lightgrid_probes::build(params, sample_probe, sh_scale);
+				ZONETOOL_INFO("GfxWorld \"%s\": %u probes moved out of geometry, %u drop blocked H1 lightGrid corners",
+					asset->name, moved_samples, blocked_samples);
 				ZONETOOL_INFO("GfxWorld \"%s\": probe volume built in %.1fs", asset->name,
 					std::chrono::duration<double>(std::chrono::steady_clock::now() - build_start).count());
 

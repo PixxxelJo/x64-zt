@@ -1,6 +1,7 @@
 #include <std_include.hpp>
 
 #include "../include.hpp"
+#include "clipmap.hpp"
 #include "comworld.hpp"
 
 #include <iw7/assets/comworld.hpp>
@@ -110,7 +111,10 @@ namespace zonetool::h1
 				new_asset->primaryLights = convert_primary_lights(asset->primaryLights, asset->primaryLightCount, allocator);
 				COPY_VALUE(primaryLightEnvCount);
 
-				new_asset->firstScriptablePrimaryLight = new_asset->primaryLightCount;
+				const auto* clipmap = db_find_x_asset_header_safe(ASSET_TYPE_CLIPMAP, asset->name).clipMap;
+				const auto first_scriptable = clipmap ? clip_map::first_scriptable_light(clipmap, asset->primaryLightCount) : std::nullopt;
+				new_asset->firstScriptablePrimaryLight = first_scriptable.value_or(new_asset->primaryLightCount);
+				new_asset->scriptablePrimaryLightCount = new_asset->primaryLightCount - new_asset->firstScriptablePrimaryLight;
 				
 				//REINTERPRET_CAST_SAFE(primaryLightEnvs);
 				new_asset->primaryLightEnvCount = asset->primaryLightCount;

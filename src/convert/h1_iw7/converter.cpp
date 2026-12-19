@@ -900,8 +900,9 @@ namespace zonetool::convert::h1_iw7
 					alias.donutFadeEnd = alias.distMin;
 
 					alias.flags.channel = is_3d ? chan_3d : chan_2d;
-					alias.flags.type = (streamed || flac_bytes.size() > 512u * 1024u) ? target::SAT_STREAMED : target::SAT_LOADED;
-					alias.flags.looping = is_loop ? ((is_rand_loop || is_3d) ? 3u : 1u) : 0u;
+					const bool stream_large_file = !(is_loop && is_3d) && flac_bytes.size() > 512u * 1024u;
+					alias.flags.type = (streamed || stream_large_file) ? target::SAT_STREAMED : target::SAT_LOADED;
+					alias.flags.looping = is_loop ? (is_rand_loop ? 3u : 1u) : 0u;
 					alias.flags.ignoreDistanceCheck = 1u;
 
 					alias.probability = src.probability > 0.0f ? src.probability : 1.0f;
@@ -950,19 +951,27 @@ namespace zonetool::convert::h1_iw7
 			bank->bank.alias = allocator.allocate_array<target::SndAliasList>(lists.size());
 			std::ranges::copy(lists, bank->bank.alias);
 
-			target::aliases::dump(&bank->bank);
+			if (const auto it = g_map_ambience.find(map); it != g_map_ambience.end() &&
+				converted_names.contains(utils::string::to_lower(it->second)))
 			{
-				auto file = filesystem::file("soundbank\\"s + bank->bank.name + ".json"s);
-				file.open("wb");
-				ordered_json data;
-				data["name"] = bank->bank.name;
-				data["zone"] = bank->bank.zone;
-				data["gameLanguage"] = bank->bank.gameLanguage;
-				data["soundLanguage"] = bank->bank.soundLanguage;
-				data["aliases"][0] = target::aliases::get_path(&bank->bank);
-				file.write(data.dump(4));
-				file.close();
+				auto& table = bank->bank.soundTable;
+				table.zoneCount = 1;
+				table.zones = allocator.allocate<target::ZoneDef>();
+				auto& zone = table.zones[0];
+				zone.zoneName = bank->bank.zone;
+				zone.ambientStream = allocator.duplicate_string(it->second);
+				zone.reverbIndex = -1;
+				zone.startOcclusionIndex = -1;
+				zone.startFilterIndex = -1;
+				zone.startMixIndex = -1;
+				zone.startAdsrZoneIndex = -1;
+				zone.startNPCAdsrZoneIndex = -1;
+				zone.ambientDefIndex = -1;
+				zone.unkIndex = -1;
+				zone.startFullOccIndex = -1;
+				zone.startPlayerBreathStateIndex = -1;
 			}
+			target::sound_bank::dump_data(&bank->bank);
 
 			ZONETOOL_INFO("Converted H1 map soundbank \"%s\": %zu alias lists, %zu aliases, %zu FLAC files",
 				bank->bank.name, lists.size(), total_aliases, written_files.size());
@@ -1040,13 +1049,12 @@ namespace zonetool::convert::h1_iw7
 					}
 					for (const auto& fl : target::clip_map::scriptable_flickers())
 					{
-						if (!fl.model_on.empty() && utils::io::file_exists(filesystem::get_dump_path() + "xmodel\\" + fl.model_on + ".xmb"))
+						for (const auto& state : fl.states)
 						{
-							mdl_names.insert(fl.model_on);
-						}
-						if (!fl.model_off.empty() && utils::io::file_exists(filesystem::get_dump_path() + "xmodel\\" + fl.model_off + ".xmb"))
-						{
-							mdl_names.insert(fl.model_off);
+							if (!state.model.empty() && utils::io::file_exists(filesystem::get_dump_path() + "xmodel\\" + state.model + ".xmb"))
+							{
+								mdl_names.insert(state.model);
+							}
 						}
 					}
 					g_script_models = mdl_names;
@@ -1064,7 +1072,8 @@ namespace zonetool::convert::h1_iw7
 
 					std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> target_tag_fxs;
 					{
-						const auto& map_gsc = g_level_scripts[std::format("maps/mp/{}.gsc", map)];
+						const auto* script = source::db_find_x_asset_header_safe(source::ASSET_TYPE_RAWFILE, std::format("maps/mp/{}.gsc", map)).rawfile;
+						const auto map_gsc = script ? rawfile_text(script) : std::string{};
 						const std::regex block_re(R"re(getentarray\s*\(\s*"([^"]+)"\s*,\s*"targetname"\s*\)\s*\)\s*\{([^}]*)\})re", std::regex_constants::icase);
 						const std::regex tag_fx_re(R"re(playfxontag\s*\(\s*(?:level\._effect\s*\[\s*"([^"]+)"\s*\]|(?:[\w\\]+::)?getfx\s*\(\s*"([^"]+)"\s*\))\s*,\s*[\w\.]+\s*,\s*"([^"]+)"\s*\))re", std::regex_constants::icase);
 						for (std::sregex_iterator it(map_gsc.begin(), map_gsc.end(), block_re), end; it != end; ++it)
@@ -1176,13 +1185,13 @@ namespace zonetool::convert::h1_iw7
 							"        playfx( level._effect[\"{}\"], {} );",
 							st_fx, st_fx, st_origin);
 					}
-					for (const auto& fl : target::clip_map::scriptable_flickers())
+					const auto& flickers = target::clip_map::scriptable_flickers();
+					for (auto i = 0u; i < flickers.size(); i++)
 					{
 						anim_body += std::format(
 							"\n    foreach ( ent in getentarray( \"{}\", \"targetname\" ) )\n"
-							"        ent thread zt_flicker_model( \"{}\", \"{}\", {}, {}, {}, {} );",
-							fl.targetname, fl.model_on, fl.model_off,
-							fl.delay_on_min, fl.delay_on_max, fl.delay_off_min, fl.delay_off_max);
+							"        ent thread zt_flicker( zt_flicker_states_{}() );",
+							flickers[i].targetname, i);
 					}
 				}
 			}
@@ -1191,17 +1200,122 @@ namespace zonetool::convert::h1_iw7
 			if (!anim_body.empty())
 			{
 				anim_func = std::format("\nzt_play_animated_models()\n{{\n    wait( 0.05 );{}\n}}\n", anim_body);
-				if (!target::clip_map::scriptable_flickers().empty())
+				const auto& flickers = target::clip_map::scriptable_flickers();
+				for (auto i = 0u; i < flickers.size(); i++)
+				{
+					anim_func += std::format("\nzt_flicker_states_{}()\n{{\n    states = [];", i);
+					for (auto s = 0u; s < flickers[i].states.size(); s++)
+					{
+						const auto& state = flickers[i].states[s];
+						const auto model = state.model.empty() ? std::string{"undefined"} : std::format("\"{}\"", state.model);
+						if (state.has_light)
+						{
+							anim_func += std::format("\n    states[{}] = zt_flicker_state( {}, {:.6f}, {:.6f}, {}, {}, {} );", s, model,
+								state.light_scale_min, state.light_scale_max, state.transition_min, state.transition_max, state.transition_until_change ? 1 : 0);
+						}
+						else
+						{
+							anim_func += std::format("\n    states[{}] = zt_flicker_state( {} );", s, model);
+						}
+
+						for (const auto& change : state.changes)
+						{
+							anim_func += std::format("\n    states[{}] zt_flicker_change( {}, {}, {} );", s, change.target, change.delay_min, change.delay_max);
+						}
+					}
+					anim_func += "\n    return states;\n}\n";
+				}
+
+				if (!flickers.empty())
 				{
 					anim_func += R"(
-zt_flicker_model( model_on, model_off, on_min, on_max, off_min, off_max )
+zt_flicker_state( model, scale_min, scale_max, transition_min, transition_max, transition_until_change )
 {
+    state = spawnstruct();
+    state.model = model;
+    state.scale_min = scale_min;
+    state.scale_max = scale_max;
+    state.transition_min = transition_min;
+    state.transition_max = transition_max;
+    state.transition_until_change = transition_until_change;
+    state.changes = [];
+    return state;
+}
+
+zt_flicker_change( target, delay_min, delay_max )
+{
+    change = spawnstruct();
+    change.target = target;
+    change.delay_min = delay_min;
+    change.delay_max = delay_max;
+    self.changes[self.changes.size] = change;
+}
+
+zt_flicker( states )
+{
+    light = undefined;
+    base = 0;
+    if ( isdefined( self.target ) )
+        light = getent( self.target, "targetname" );
+    if ( isdefined( light ) )
+        base = light getlightintensity();
+
+    scale = 1.0;
+    from = 1.0;
+    to = 1.0;
+    start = 0;
+    transition = 0;
+    index = 0;
     for ( ;; )
     {
-        wait( randomfloatrange( on_min, on_max ) );
-        self setmodel( model_off );
-        wait( randomfloatrange( off_min, off_max ) );
-        self setmodel( model_on );
+        state = states[index];
+        if ( isdefined( state.model ) )
+            self setmodel( state.model );
+
+        next = undefined;
+        delay = 0;
+        foreach ( change in state.changes )
+        {
+            change_delay = randomintrange( change.delay_min, change.delay_max + 1 );
+            if ( !isdefined( next ) || change_delay < delay )
+            {
+                next = change.target;
+                delay = change_delay;
+            }
+        }
+
+        if ( isdefined( state.scale_min ) )
+        {
+            from = scale;
+            to = state.scale_min;
+            if ( state.scale_max > state.scale_min )
+                to = randomfloatrange( state.scale_min, state.scale_max );
+            start = gettime();
+            transition = randomintrange( state.transition_min, state.transition_max + 1 );
+            if ( state.transition_until_change )
+                transition = delay;
+        }
+
+        end = gettime() + delay;
+        for ( ;; )
+        {
+            now = gettime();
+            if ( isdefined( light ) )
+            {
+                scale = to;
+                if ( now - start < transition )
+                    scale = from + ( to - from ) * ( now - start ) / transition;
+                light setlightintensity( base * scale );
+            }
+
+            if ( isdefined( next ) && now >= end )
+                break;
+            if ( !isdefined( next ) && ( !isdefined( light ) || now - start >= transition ) )
+                return;
+            wait( 0.05 );
+        }
+
+        index = next;
     }
 }
 )";
@@ -1244,7 +1358,6 @@ zt_flicker_model( model_on, model_off, on_min, on_max, off_min, off_max )
 			if (!amb_alias.empty() && available_sounds.contains(utils::string::to_lower(amb_alias)))
 			{
 				used_sound_aliases.insert(amb_alias);
-				sound_body += std::format("\n    e = spawn( \"script_origin\", (0, 0, 0) );\n    e playloopsound( \"{}\" );", amb_alias);
 			}
 			for (const auto& s : loop_sounds)
 			{
@@ -1464,10 +1577,14 @@ zt_interval_sound( origin, alias, min_delay, max_delay )
 							if (st->columnCount >= 3)
 							{
 								const auto* c0 = st->values[r * st->columnCount + 0].string;
-								const auto* c2 = st->values[r * st->columnCount + 2].string;
-								if (c0 && c2 && *c2 && utils::string::to_lower(c0) == snd_map)
+								const auto* stream = st->values[r * st->columnCount + 1].string;
+								if (!stream || !*stream)
 								{
-									g_map_ambience[snd_map] = c2;
+									stream = st->values[r * st->columnCount + 2].string;
+								}
+								if (c0 && stream && *stream && utils::string::to_lower(c0) == snd_map)
+								{
+									g_map_ambience[snd_map] = stream;
 									break;
 								}
 							}

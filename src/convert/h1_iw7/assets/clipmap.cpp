@@ -244,75 +244,157 @@ namespace zonetool::h1
 					return {};
 				}
 
-				bool find_scriptable_flicker(const ScriptableDef* def, const XModel* base_model, scriptable_flicker& out)
+				float light_luminance(const float* color)
 				{
-					if (!def || !def->name || !def->parts || !base_model || !base_model->name)
+					return 0.2126f * color[0] + 0.7152f * color[1] + 0.0722f * color[2]; // SP_light (0x1404003E0)
+				}
+
+				const XModel* scriptable_model(const ScriptableInstance& instance)
+				{
+					const auto* model = instance.currentModel ? instance.currentModel : (instance.def ? instance.def->baseModel : nullptr);
+					return model && model->name && *model->name ? model : nullptr;
+				}
+
+				const ScriptablePartDef* find_flicker_part(const ScriptableInstance& instance)
+				{
+					const auto* def = instance.def;
+					if (!def || !def->parts || !scriptable_model(instance) || !find_scriptable_idle_anim(def).empty())
 					{
-						return false;
+						return nullptr;
 					}
+
 					for (unsigned char p = 0; p < def->partCount; p++)
 					{
 						const auto& part = def->parts[p];
-						if (!part.states || part.stateCount < 2)
+						if (!part.states || !part.stateCount)
 						{
 							continue;
 						}
-						std::string alt_model;
-						bool has_timed_cycle = false;
-						float on_min = 0.0f, on_max = 0.0f;
-						float off_min = 0.0f, off_max = 0.0f;
-						for (unsigned char s = 0; s < part.stateCount; s++)
+
+						const auto& initial = part.states[0]; // ScriptableSv_InitServerInstances (0x1403EB6C7)
+						if (std::any_of(initial.onEnterEvents, initial.onEnterEvents + initial.onEnterEventCount,
+							[](const ScriptableEventDef& event) { return event.type == SCRIPTABLE_EVENT_STATECHANGE; }))
 						{
-							const auto& st = part.states[s];
-							std::string st_model;
-							float dmin = 0.0f, dmax = 0.0f;
-							bool has_sc = false;
-							for (unsigned char e = 0; e < st.onEnterEventCount; e++)
-							{
-								const auto& ev = st.onEnterEvents[e];
-								if (ev.type == SCRIPTABLE_EVENT_MODEL && ev.data.setModel.model && ev.data.setModel.model->name)
-								{
-									st_model = ev.data.setModel.model->name;
-								}
-								else if (ev.type == SCRIPTABLE_EVENT_STATECHANGE)
-								{
-									has_sc = true;
-									dmin = std::max(0.05f, static_cast<float>(ev.data.stateChange.delayMin) / 1000.0f);
-									dmax = std::max(dmin, static_cast<float>(ev.data.stateChange.delayMax) / 1000.0f);
-								}
-							}
-							if (!st_model.empty() && st_model != base_model->name)
-							{
-								alt_model = st_model;
-								if (has_sc)
-								{
-									off_min = dmin;
-									off_max = dmax;
-								}
-							}
-							else if (has_sc && on_max == 0.0f)
-							{
-								on_min = dmin;
-								on_max = dmax;
-							}
-							if (has_sc)
-							{
-								has_timed_cycle = true;
-							}
-						}
-						if (has_timed_cycle && !alt_model.empty())
-						{
-							out.targetname = std::string("zt_flicker_") + def->name;
-							out.model_on = base_model->name;
-							out.model_off = alt_model;
-							out.delay_on_min = on_min > 0.0f ? on_min : 0.4f;
-							out.delay_on_max = on_max >= out.delay_on_min ? on_max : std::max(out.delay_on_min, 2.5f);
-							out.delay_off_min = off_min > 0.0f ? off_min : 0.05f;
-							out.delay_off_max = off_max >= out.delay_off_min ? off_max : std::max(out.delay_off_min, 0.25f);
-							return true;
+							return &part;
 						}
 					}
-					return false;
+
+					return nullptr;
+				}
+
+				unsigned int event_light_index(const ScriptableInstance& instance, const ScriptableEventLightSettingsDef& light)
+				{
+					unsigned int index{};
+					if (!(light.flags & SCRIPTABLE_LIGHT_SETTINGS_TARGET_LIGHTS) && instance.eventConstantsBuf
+						&& light.lightIndexConstIndex + sizeof(index) <= instance.def->eventConstantsSize)
+					{
+						std::memcpy(&index, instance.eventConstantsBuf + light.lightIndexConstIndex, sizeof(index));
+					}
+					return index;
+				}
+
+				unsigned int find_flicker_light(const ScriptableInstance& instance, const ScriptablePartDef& part, const unsigned int light_count)
+				{
+					for (unsigned char s = 0; s < part.stateCount; s++)
+					{
+						const auto& state = part.states[s];
+						for (unsigned char e = 0; e < state.onEnterEventCount; e++)
+						{
+							const auto& event = state.onEnterEvents[e];
+							if (event.type != SCRIPTABLE_EVENT_LIGHTSETTINGS)
+							{
+								continue;
+							}
+
+							const auto index = event_light_index(instance, event.data.lightSettings);
+							if (index && index < light_count)
+							{
+								return index;
+							}
+						}
+					}
+
+					return 0;
+				}
+
+				scriptable_state convert_flicker_state(const ScriptableInstance& instance, const ScriptableStateDef& source,
+					const unsigned int light_index, const float* light_color)
+				{
+					scriptable_state state{};
+					for (unsigned char e = 0; e < source.onEnterEventCount; e++)
+					{
+						const auto& event = source.onEnterEvents[e];
+						if (event.type == SCRIPTABLE_EVENT_MODEL && event.data.setModel.model && event.data.setModel.model->name)
+						{
+							state.model = event.data.setModel.model->name;
+						}
+						else if (event.type == SCRIPTABLE_EVENT_STATECHANGE)
+						{
+							const auto& change = event.data.stateChange;
+							state.changes.push_back({change.targetIndex, change.delayMin, change.delayMax});
+						}
+						else if (event.type == SCRIPTABLE_EVENT_LIGHTSETTINGS)
+						{
+							const auto& light = event.data.lightSettings;
+							const auto index = event_light_index(instance, light);
+							if (!light_color || index != light_index)
+							{
+								ZONETOOL_WARNING("scriptable \"%s\": light event of state \"%s\" is not converted (light %u)",
+									instance.def->name, SL_ConvertToString(source.name), index);
+								continue;
+							}
+
+							auto scale = 1.0f;
+							if (light.flags & SCRIPTABLE_LIGHT_SETTINGS_USE_COLOR)
+							{
+								const float color[3] = {light.color[0] / 255.0f, light.color[1] / 255.0f, light.color[2] / 255.0f};
+								const auto base = light_luminance(light_color);
+								scale = base > 0.0f ? light_luminance(color) / base : 0.0f;
+								ZONETOOL_WARNING("scriptable \"%s\": state \"%s\" sets the light color, only its intensity is converted",
+									instance.def->name, SL_ConvertToString(source.name));
+							}
+
+							if (light.radiusScaleMin != 655 || light.radiusScaleMax != 655) // 1.0 (0x1403E52EA)
+							{
+								ZONETOOL_WARNING("scriptable \"%s\": state \"%s\" radius scale is not converted", instance.def->name,
+									SL_ConvertToString(source.name));
+							}
+
+							state.has_light = true;
+							state.light_scale_min = light.intensityScaleMin * scale;
+							state.light_scale_max = light.intensityScaleMax * scale;
+							state.transition_min = light.transitionTimeMin;
+							state.transition_max = light.transitionTimeMax;
+							state.transition_until_change = (light.flags & SCRIPTABLE_LIGHT_SETTINGS_USE_STATE_TRANSITION_TIME) != 0;
+						}
+					}
+
+					return state;
+				}
+
+				const scriptable_flicker& add_scriptable_flicker(const ScriptableInstance& instance, const ScriptablePartDef& part,
+					const unsigned int light_index, const float* light_color)
+				{
+					scriptable_flicker flicker{};
+					for (unsigned char s = 0; s < part.stateCount; s++)
+					{
+						flicker.states.push_back(convert_flicker_state(instance, part.states[s], light_index, light_color));
+					}
+
+					for (auto n = 0u;; n++)
+					{
+						flicker.targetname = n ? std::format("zt_flicker_{}_{}", instance.def->name, n) : std::format("zt_flicker_{}", instance.def->name);
+						const auto existing = std::ranges::find(g_scriptable_flickers, flicker.targetname, &scriptable_flicker::targetname);
+						if (existing == g_scriptable_flickers.end())
+						{
+							return g_scriptable_flickers.emplace_back(std::move(flicker));
+						}
+
+						if (existing->states == flicker.states)
+						{
+							return *existing;
+						}
+					}
 				}
 
 				std::string append_scriptable_models(const clipMap_t* clipmap)
@@ -324,25 +406,21 @@ namespace zonetool::h1
 						return result;
 					}
 
+					const auto* world = db_find_x_asset_header_safe(ASSET_TYPE_COMWORLD, clipmap->name).comWorld;
+					const auto light_count = world ? world->primaryLightCount : 0u;
+					std::set<unsigned int> lights;
 					unsigned int converted = 0;
 					for (unsigned int i = 0; i < sm.instanceCount; i++)
 					{
 						const auto& inst = sm.instances[i];
-						const auto* model = inst.currentModel ? inst.currentModel : (inst.def ? inst.def->baseModel : nullptr);
-						if (!model || !model->name || !*model->name)
+						const auto* model = scriptable_model(inst);
+						if (!model)
 						{
 							continue;
 						}
 						particle_system::require_model(model->name);
 
 						const auto anim = find_scriptable_idle_anim(inst.def);
-						scriptable_flicker flicker{};
-						const bool is_flicker = anim.empty() && find_scriptable_flicker(inst.def, model, flicker);
-						if (is_flicker)
-						{
-							particle_system::require_model(flicker.model_off.c_str());
-						}
-
 						result.append("{\n");
 						result.append("\"classname\" \"script_model\"\n");
 						result.append(std::format("\"model\" \"{}\"\n", model->name));
@@ -356,20 +434,43 @@ namespace zonetool::h1
 								g_scriptable_anims.push_back(anim);
 							}
 						}
-						else if (is_flicker)
+						else if (const auto* part = find_flicker_part(inst))
 						{
-							result.append(std::format("\"targetname\" \"{}\"\n", flicker.targetname));
-							if (std::ranges::none_of(g_scriptable_flickers, [&](const auto& f) { return f.targetname == flicker.targetname; }))
+							const auto light_index = find_flicker_light(inst, *part, light_count);
+							const auto* light_color = light_index ? world->primaryLights[light_index].color : nullptr;
+							const auto& flicker = add_scriptable_flicker(inst, *part, light_index, light_color);
+							for (const auto& state : flicker.states)
 							{
-								g_scriptable_flickers.push_back(flicker);
+								if (!state.model.empty())
+								{
+									particle_system::require_model(state.model.c_str());
+								}
+							}
+
+							result.append(std::format("\"targetname\" \"{}\"\n", flicker.targetname));
+							if (light_index)
+							{
+								result.append(std::format("\"target\" \"zt_light_{}\"\n", light_index));
+								lights.insert(light_index);
 							}
 						}
 						result.append("}\n");
 						converted++;
 					}
 
-					ZONETOOL_INFO("mapents: converted %u/%u scriptable instances to script_model (%zu anims, %zu flickers)",
-						converted, sm.instanceCount, g_scriptable_anims.size(), g_scriptable_flickers.size());
+					for (const auto index : lights)
+					{
+						const auto& light = world->primaryLights[index];
+						result.append("{\n");
+						result.append("\"classname\" \"light\"\n");
+						result.append(std::format("\"pl#\" \"{}\"\n", index));
+						result.append(std::format("\"origin\" \"{} {} {}\"\n", light.origin[0], light.origin[1], light.origin[2]));
+						result.append(std::format("\"targetname\" \"zt_light_{}\"\n", index));
+						result.append("}\n");
+					}
+
+					ZONETOOL_INFO("mapents: converted %u/%u scriptable instances to script_model (%zu anims, %zu flickers, %zu lights)",
+						converted, sm.instanceCount, g_scriptable_anims.size(), g_scriptable_flickers.size(), lights.size());
 					return result;
 				}
 
@@ -897,6 +998,23 @@ namespace zonetool::h1
 			const std::vector<scriptable_flicker>& scriptable_flickers()
 			{
 				return g_scriptable_flickers;
+			}
+
+			std::optional<unsigned int> first_scriptable_light(const clipMap_t* asset, const unsigned int light_count)
+			{
+				std::optional<unsigned int> first;
+				const auto& sm = asset->scriptableMapEnts;
+				for (auto i = 0u; sm.instances && i < sm.instanceCount; i++)
+				{
+					const auto* part = find_flicker_part(sm.instances[i]);
+					const auto index = part ? find_flicker_light(sm.instances[i], *part, light_count) : 0u;
+					if (index)
+					{
+						first = std::min(first.value_or(index), index);
+					}
+				}
+
+				return first;
 			}
 
 			void clear_scriptable_anims()
