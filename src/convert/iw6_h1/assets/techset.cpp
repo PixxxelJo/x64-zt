@@ -1879,9 +1879,6 @@ namespace zonetool::iw6
 					}
 					else
 					{
-						ZONETOOL_ERROR("Unable to map code constant %d for technique '%s'!",
-							arg->u.codeConst.index, technique->hdr.name);
-
 						new_arg.type = zonetool::h1::MTL_ARG_LITERAL_CONST;
 						new_arg.u.literalConst = allocator.allocate_array<float>(4);
 
@@ -1891,6 +1888,9 @@ namespace zonetool::iw6
 						}
 						else
 						{
+							ZONETOOL_ERROR("Unable to map code constant %d for technique '%s'!",
+								arg->u.codeConst.index, technique->hdr.name);
+
 							new_arg.u.literalConst[0] = 0.0f;
 							new_arg.u.literalConst[1] = 0.0f;
 							new_arg.u.literalConst[2] = 0.0f;
@@ -4153,6 +4153,7 @@ namespace zonetool::iw6
 				utils::memory::allocator allocator;
 				const auto converted_asset = convert(asset, allocator);
 				zonetool::h1::techset::dump(converted_asset);
+				remove_source_csv_rows("techset", asset->name);
 			}
 		}
 	}
