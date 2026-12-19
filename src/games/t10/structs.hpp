@@ -5344,7 +5344,9 @@ namespace zonetool::t10
 		float unknown78[2];
 		float cosHalfFovOuter;
 		float cosHalfFovInner;
-		char unknown88[0x18];
+		char unknown88[0x11];
+		unsigned char unknown99;
+		char unknown9A[0x6];
 		float shadowNearPlaneBias;
 		float unknownA4[3];
 		unsigned int unknownB0;
@@ -13380,40 +13382,78 @@ namespace zonetool::t10
 		char unknown3C[0x4];
 	}; assert_sizeof(MapEntsEffectRecord40, 0x40);
 
+	struct MapEntsOneshotEffect
+	{
+		vec3_t origin;
+		vec3_t angles;
+		char unknown18[0x8];
+		MapEntsSoundList* sounds;
+		float radius;
+		int delayMsec;
+		ParticleSystemDef* vfx;
+		unsigned short unknown38;
+		char priority;
+		char unknown3B;
+		unsigned char areaSwap[2];
+		char unknown3E;
+		char unknown3F;
+	}; assert_sizeof(MapEntsOneshotEffect, 0x40);
+
 	struct MapEntsVfxSoundRecord
 	{
 		char unknown0[0x20];
 		MapEntsSoundList* sounds;
 		ParticleSystemDef* vfx;
-		char unknown30[0x10];
+		float radius;
+		unsigned short unknown34;
+		char priority;
+		char unknown37;
+		unsigned char areaSwap[2];
+		char unknown3A[0x6];
 	}; assert_sizeof(MapEntsVfxSoundRecord, 0x40);
 
 	struct MapEntsSoundUser30
 	{
 		char unknown0[0x20];
 		MapEntsSoundList* sounds;
-		char unknown28[0x8];
+		char priority;
+		char unknown29;
+		unsigned short unknown2A;
+		unsigned char areaSwap[2];
+		char unknown2E[0x2];
 	}; assert_sizeof(MapEntsSoundUser30, 0x30);
 
 	struct MapEntsSoundUser38
 	{
 		char unknown0[0x20];
 		MapEntsSoundList* sounds;
-		char unknown28[0x10];
+		char priority;
+		char unknown29;
+		unsigned short unknown2A;
+		unsigned char areaSwap[2];
+		char unknown2E[0xA];
 	}; assert_sizeof(MapEntsSoundUser38, 0x38);
 
 	struct MapEntsSoundUser40
 	{
 		char unknown0[0x20];
 		MapEntsSoundList* sounds;
-		char unknown28[0x18];
+		char priority;
+		char unknown29;
+		unsigned short unknown2A;
+		unsigned char areaSwap[2];
+		char unknown2E[0x12];
 	}; assert_sizeof(MapEntsSoundUser40, 0x40);
 
 	struct MapEntsSoundUser1D0
 	{
 		char unknown0[0x20];
 		MapEntsSoundList* sounds;
-		char unknown28[0x1A8];
+		char priority;
+		char unknown29;
+		unsigned short unknown2A;
+		unsigned char areaSwap[2];
+		char unknown2E[0x1A2];
 	}; assert_sizeof(MapEntsSoundUser1D0, 0x1D0);
 
 	struct MapEntsScriptStringPair
@@ -13426,7 +13466,7 @@ namespace zonetool::t10
 	struct MapFxObjectsData
 	{
 		unsigned int oneshotEffectCount;
-		MapEntsEffectRecord40* oneshotEffects;
+		MapEntsOneshotEffect* oneshotEffects;
 		SpatialPartition_Tree* oneshotEffectsTree;
 		unsigned int unknown18;
 		unsigned int* unknown20;
@@ -13492,7 +13532,8 @@ namespace zonetool::t10
 		unsigned int unknown100;
 		scr_string_t* unknown108;
 		MapEntsUnknown778 unknown110;
-		char unknown120[0x8];
+		unsigned int effectCount;
+		char unknown124[0x4];
 	}; assert_sizeof(MapFxObjects, 0x128);
 
 	struct MapEntsMayhemRecord
@@ -17998,7 +18039,12 @@ namespace zonetool::t10
 	struct WaterVis
 	{
 		XHash name;
-		char unknown8[0x198];
+		char unknown8[0x48];
+		char unknown50[0x1C];
+		float unknown6C;
+		float unknown70;
+		float unknown74;
+		char unknown78[0x128];
 		GfxImage* images[8];
 		FxCombinedDef effects[3];
 		char unknown1F8[0x10];

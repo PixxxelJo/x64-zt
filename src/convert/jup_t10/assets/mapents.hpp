@@ -6,4 +6,8 @@ namespace zonetool::jup::converter::t10::mapents
 	void dump(MapEnts* asset);
 	void dump(MapEntsTrZone* asset);
 	void dump(MapEdgeList* asset);
+	void dump(ScriptableDef* asset);
+	void dump(SndAsset* asset);
+	void dump(SndBank* asset);
+	void dump(SndBankTransient* asset);
 }

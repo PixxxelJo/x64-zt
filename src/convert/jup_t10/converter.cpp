@@ -22,11 +22,13 @@ namespace zonetool::jup::converter::t10
 				type == "netconststrings" || type == "xanimcurve" || type == "fogspline" || type == "iesprofile" ||
 				type == "lightstate" || type == "xmodelsurfs" || type == "xmodeldetailcollision" ||
 				type == "physicsfxshape" || type == "physicssfxeventasset" || type == "decalvolumemask" ||
-				type == "gfxumbratome" || type == "edgelist" || type == "collisiontile" || type == "techset")
+				type == "gfxumbratome" || type == "edgelist" || type == "collisiontile" || type == "techset" ||
+				type == "sndasset")
 			{
 				return 0;
 			}
-			if (type == "lightdef" || type == "decalvolumematerial" || type == "physicsasset")
+			if (type == "lightdef" || type == "decalvolumematerial" || type == "physicsasset" ||
+				type == "soundbank" || type == "soundbanktransient")
 			{
 				return 1;
 			}
@@ -38,26 +40,34 @@ namespace zonetool::jup::converter::t10
 			{
 				return 3;
 			}
+			if (type == "particlesystem")
+			{
+				return 4;
+			}
+			if (type == "scriptable" || type == "watersystem" || type == "watervis")
+			{
+				return 5;
+			}
 			if (type == "glass_map" || type == "com_map" || type == "fx_map_trzone" || type == "gfx_map_trzone" ||
 				type == "map_ents_trzone" || type == "dynentitylist" || type == "map_game_objects" ||
 				type == "map_fx_objects")
 			{
-				return 4;
+				return 6;
 			}
 			if (type == "gfx_map" || type == "fx_map" || type == "map_ents")
 			{
-				return 5;
+				return 7;
 			}
 			if (type == "col_map")
 			{
-				return 6;
+				return 8;
 			}
 			if (type == "streaminginfo")
 			{
-				return 7;
+				return 9;
 			}
 
-			return 8;
+			return 10;
 		}
 	}
 
@@ -195,6 +205,27 @@ namespace zonetool::convert::jup_t10
 				break;
 			case source::ASSET_TYPE_GLASSWORLD:
 				target::fxworld::dump(header_as<source::GlassWorld>(header));
+				break;
+			case source::ASSET_TYPE_WATERSYSTEM:
+				target::fxworld::dump(header_as<source::WaterSystem>(header));
+				break;
+			case source::ASSET_TYPE_WATERVIS:
+				target::fxworld::dump(header_as<source::WaterVis>(header));
+				break;
+			case source::ASSET_TYPE_VFX:
+				target::fxworld::dump(header_as<source::ParticleSystemDef>(header));
+				break;
+			case source::ASSET_TYPE_SCRIPTABLE:
+				target::mapents::dump(header_as<source::ScriptableDef>(header));
+				break;
+			case source::ASSET_TYPE_SNDASSET:
+				target::mapents::dump(header_as<source::SndAsset>(header));
+				break;
+			case source::ASSET_TYPE_SOUND_BANK:
+				target::mapents::dump(header_as<source::SndBank>(header));
+				break;
+			case source::ASSET_TYPE_SOUND_BANK_TRANSIENT:
+				target::mapents::dump(header_as<source::SndBankTransient>(header));
 				break;
 			case source::ASSET_TYPE_STREAMING_INFO:
 				target::streaminginfo::dump(header_as<source::StreamingInfo>(header));

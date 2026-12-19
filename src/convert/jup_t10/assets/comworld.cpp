@@ -55,6 +55,8 @@ namespace zonetool::jup::converter::t10::comworld
 			result.cosHalfFovOuter = light.cosHalfFovOuter;
 			result.cosHalfFovInner = light.cosHalfFovInner;
 			std::memcpy(result.unknown88, light.unknown70, sizeof(result.unknown88));
+			result.unknown99 = 0x10 | (light.canUseShadowMap ? 0x02 : 0x00);
+			std::memcpy(result.unknown9A, light.unknown70 + sizeof(result.unknown88) + 1, sizeof(result.unknown9A));
 			result.shadowNearPlaneBias = light.shadowNearPlaneBias;
 			result.unknownA4[0] = light.unknown8C;
 			result.unknownA4[1] = light.unknown90;

@@ -25,10 +25,12 @@ namespace zonetool::jup::converter::t10::material
 
 		constexpr std::uint64_t jup_minimap_techset = 0x64804a97dad66dc8ull;
 		constexpr std::uint64_t t10_minimap_techset = 0x59f1326d1bc11867ull;
+		constexpr std::uint32_t jup_flag_effect = 0x400000u;
 		constexpr std::uint32_t jup_flag_world = 0x200000u;
 		constexpr std::uint32_t jup_flag_model = 0x80000u;
 		constexpr std::uint32_t jup_flag_lit = 0x10000u;
 		constexpr std::uint32_t jup_flag_vblend = 0x2u;
+		constexpr std::uint64_t t10_flag_effect = 0x200000ull;
 		constexpr std::uint64_t t10_flag_world = 0x100000ull;
 		constexpr std::uint64_t t10_flag_model = 0x20000ull;
 		constexpr std::uint64_t t10_flag_lit = 0x4000ull;
@@ -137,6 +139,7 @@ namespace zonetool::jup::converter::t10::material
 		struct material_profile
 		{
 			bool sky;
+			bool effect;
 			bool world;
 			bool model;
 			bool lit;
@@ -225,6 +228,7 @@ namespace zonetool::jup::converter::t10::material
 				{
 					material_profile prof{};
 					prof.sky = (material->unknownC & target::SURFACE_FLAG_SKY) != 0;
+					prof.effect = (material->unknown10 & t10_flag_effect) != 0;
 					prof.world = (material->unknown10 & t10_flag_world) != 0;
 					prof.model = (material->unknown10 & t10_flag_model) != 0;
 					prof.lit = (material->unknown10 & t10_flag_lit) != 0;
@@ -506,6 +510,7 @@ namespace zonetool::jup::converter::t10::material
 		{
 			material_profile prof{};
 			prof.sky = (asset->surfaceFlags & SURFACE_FLAG_SKY) != 0;
+			prof.effect = (asset->unknown10 & jup_flag_effect) != 0;
 			prof.world = (asset->unknown10 & jup_flag_world) != 0;
 			prof.model = (asset->unknown10 & jup_flag_model) != 0;
 			prof.lit = (asset->unknown10 & jup_flag_lit) != 0;
@@ -521,7 +526,7 @@ namespace zonetool::jup::converter::t10::material
 
 		bool matches_domain(const material_profile& src, const material_profile& cand, const bool require_bucket)
 		{
-			if (cand.sky != src.sky || cand.world != src.world || cand.model != src.model)
+			if (cand.sky != src.sky || cand.effect != src.effect || cand.world != src.world || cand.model != src.model)
 			{
 				return false;
 			}
@@ -983,6 +988,85 @@ namespace zonetool::jup::converter::t10::material
 	const target::GfxWorldWeatherVolumeLighting* stock_pbg_baseline()
 	{
 		return donors().blitz_pbg();
+	}
+
+	std::optional<std::vector<unsigned char>> load_jup_grading_clut_pixels(const std::string& clut_name)
+	{
+		const auto target_hash = bare_hash(xhash_from_name(clut_name).value);
+		if (!target_hash)
+		{
+			return {};
+		}
+
+		const auto extract_pixels = [](const GfxGradingClut* clut) -> std::optional<std::vector<unsigned char>>
+		{
+			constexpr std::size_t expected_size = 32u * 32u * 32u * 8u;
+			const auto* img = clut ? clut->hdrClutImage : nullptr;
+			if (!img || (img->flags & IMG_FLAG_STREAMED) || !img->pixels.residentData
+				|| img->width != 32 || img->height != 32 || img->depth != 32
+				|| img->totalSize != expected_size)
+			{
+				return {};
+			}
+
+			const auto* bytes = reinterpret_cast<const unsigned char*>(img->pixels.residentData);
+			return std::vector<unsigned char>(bytes, bytes + expected_size);
+		};
+
+		std::optional<std::vector<unsigned char>> result;
+		db_enum_assets(ASSET_TYPE_GRADING_CLUT, [&](void* header)
+		{
+			if (result)
+			{
+				return;
+			}
+
+			const auto* clut = static_cast<const GfxGradingClut*>(header);
+			if (bare_hash(clut->name.value) == target_hash)
+			{
+				result = extract_pixels(clut);
+			}
+		});
+
+		if (result)
+		{
+			return result;
+		}
+
+		for (const auto& zone_name : jup_common_zones)
+		{
+			const auto path = game_files::find_zone(zone_name);
+			if (!path)
+			{
+				continue;
+			}
+
+			auto db = db_create();
+			db_scope scope(*db);
+			const auto zone = zonetool::jup::load_zone(*path, {}, [](const XAssetType type)
+			{
+				return type == ASSET_TYPE_GRADING_CLUT || type == ASSET_TYPE_IMAGE;
+			});
+
+			for (const auto& loaded : zone->assets)
+			{
+				if (loaded.referenced || loaded.type != ASSET_TYPE_GRADING_CLUT)
+				{
+					continue;
+				}
+
+				const auto* clut = static_cast<const GfxGradingClut*>(loaded.header);
+				if (bare_hash(clut->name.value) == target_hash)
+				{
+					if (auto pixels = extract_pixels(clut))
+					{
+						return pixels;
+					}
+				}
+			}
+		}
+
+		return {};
 	}
 
 	void register_donor_image(target::GfxImage* image)

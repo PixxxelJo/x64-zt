@@ -13919,40 +13919,71 @@ namespace zonetool::jup
 		char unknown3C[0x4];
 	}; assert_sizeof(MapEntsEffectRecord40, 0x40);
 
+	struct MapEntsOneshotEffect
+	{
+		vec3_t origin;
+		vec3_t angles;
+		char unknown18[0x8];
+		MapEntsSoundList* sounds;
+		float radius;
+		int delayMsec;
+		ParticleSystemDef* vfx;
+		char priority;
+		char unknown39;
+		unsigned char areaSwap[2];
+		char unknown3C;
+		char unknown3D[0x3];
+	}; assert_sizeof(MapEntsOneshotEffect, 0x40);
+
 	struct MapEntsEffectRecord38
 	{
 		char unknown0[0x20];
 		MapEntsSoundList* sounds;
 		ParticleSystemDef* vfx;
-		char unknown30[0x8];
+		float radius;
+		char priority;
+		char unknown35;
+		unsigned char areaSwap[2];
 	}; assert_sizeof(MapEntsEffectRecord38, 0x38);
 
 	struct MapEntsSoundUser30
 	{
 		char unknown0[0x20];
 		MapEntsSoundList* sounds;
-		char unknown28[0x8];
+		char priority;
+		char unknown29;
+		unsigned char areaSwap[2];
+		char unknown2C[0x4];
 	}; assert_sizeof(MapEntsSoundUser30, 0x30);
 
 	struct MapEntsSoundUser38
 	{
 		char unknown0[0x20];
 		MapEntsSoundList* sounds;
-		char unknown28[0x10];
+		char priority;
+		char unknown29;
+		unsigned char areaSwap[2];
+		char unknown2C[0xC];
 	}; assert_sizeof(MapEntsSoundUser38, 0x38);
 
 	struct MapEntsSoundUser40
 	{
 		char unknown0[0x20];
 		MapEntsSoundList* sounds;
-		char unknown28[0x18];
+		char priority;
+		char unknown29;
+		unsigned char areaSwap[2];
+		char unknown2C[0x14];
 	}; assert_sizeof(MapEntsSoundUser40, 0x40);
 
 	struct MapEntsSoundUser1C8
 	{
 		char unknown0[0x20];
 		MapEntsSoundList* sounds;
-		char unknown28[0x1A0];
+		char priority;
+		char unknown29;
+		unsigned char areaSwap[2];
+		char unknown2C[0x19C];
 	}; assert_sizeof(MapEntsSoundUser1C8, 0x1C8);
 
 	struct MapEntsScriptStringPair
@@ -13965,7 +13996,7 @@ namespace zonetool::jup
 	struct MapEntsEffects
 	{
 		unsigned int oneshotEffectCount;
-		MapEntsEffectRecord40* oneshotEffects;
+		MapEntsOneshotEffect* oneshotEffects;
 		SpatialPartition_Tree* oneshotEffectsTree;
 		unsigned int unknown18;
 		unsigned int* unknown20;
