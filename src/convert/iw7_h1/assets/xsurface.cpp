@@ -192,7 +192,8 @@ namespace zonetool::iw7::converter::h1::xsurface
 		}
 	}
 
-	target::XModelSurfs* convert(const XModelSurfs* asset, unsigned int vertex_lighting_index, utils::memory::allocator& allocator)
+	target::XModelSurfs* convert(const XModelSurfs* asset, unsigned int vertex_lighting_index, const std::vector<bool>& drawn,
+		utils::memory::allocator& allocator)
 	{
 		static_assert(sizeof(target::XSurfaceCollisionNode) == sizeof(XSurfaceCollisionNode));
 		static_assert(sizeof(target::XSurfaceCollisionLeaf) == sizeof(XSurfaceCollisionLeaf));
@@ -200,20 +201,24 @@ namespace zonetool::iw7::converter::h1::xsurface
 
 		const auto new_asset = allocator.allocate<target::XModelSurfs>();
 		new_asset->name = asset->name;
-		new_asset->numsurfs = asset->numsurfs;
 		new_asset->surfs = allocator.allocate_array<target::XSurface>(asset->numsurfs);
 		std::memcpy(new_asset->partBits, asset->partBits, sizeof(new_asset->partBits));
 
 		for (auto i = 0; i < asset->numsurfs; i++)
 		{
-			convert_surface(&asset->surfs[i], &new_asset->surfs[i], vertex_lighting_index, allocator);
+			if (!drawn[i])
+			{
+				continue;
+			}
+
+			convert_surface(&asset->surfs[i], &new_asset->surfs[new_asset->numsurfs++], vertex_lighting_index, allocator);
 			vertex_lighting_index += asset->surfs[i].vertCount;
 		}
 
 		return new_asset;
 	}
 
-	void dump(const XModelSurfs* asset, const unsigned int vertex_lighting_index)
+	void dump(const XModelSurfs* asset, const unsigned int vertex_lighting_index, const std::vector<bool>& drawn)
 	{
 		if (!asset || !asset->surfs || dumped_surfs.contains(asset->name))
 		{
@@ -221,7 +226,7 @@ namespace zonetool::iw7::converter::h1::xsurface
 		}
 
 		utils::memory::allocator allocator;
-		target::xsurface::dump(convert(asset, vertex_lighting_index, allocator));
+		target::xsurface::dump(convert(asset, vertex_lighting_index, drawn, allocator));
 		dumped_surfs.insert(asset->name);
 	}
 

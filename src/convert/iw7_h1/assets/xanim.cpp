@@ -3,6 +3,7 @@
 #include "../include.hpp"
 #include "particle_system.hpp"
 #include "xanim.hpp"
+#include "rig/xanim_retarget.hpp"
 
 #include <h1/assets/xanim.hpp>
 
@@ -94,6 +95,16 @@ namespace zonetool::iw7::converter::h1::xanim
 			new_asset->indices.data = asset->indices.data;
 			new_asset->notify = reinterpret_cast<zonetool::h1::XAnimNotifyInfo*>(asset->notify);
 			new_asset->deltaPart = reinterpret_cast<zonetool::h1::XAnimDeltaPart*>(asset->deltaPart);
+
+			try
+			{
+				xanim_retarget::retarget(asset, new_asset, allocator);
+			}
+			catch (const std::exception& e)
+			{
+				ZONETOOL_WARNING("xanim \"%s\" keeps the iw7 arm bones: %s", asset->name, e.what());
+			}
+
 			return new_asset;
 		}
 	}
@@ -106,7 +117,7 @@ namespace zonetool::iw7::converter::h1::xanim
 		}
 
 		const auto asset = db_find_x_asset_header_safe(ASSET_TYPE_XANIMPARTS, name).parts;
-		if (!asset)
+		if (!asset || (!asset->numframes && !asset->names))
 		{
 			return false;
 		}
@@ -115,6 +126,35 @@ namespace zonetool::iw7::converter::h1::xanim
 		collect_notetrack_fx(asset);
 		zonetool::h1::xanim_parts::dump(convert(asset, allocator));
 		add_csv_row(zonetool::h1::type_to_string(zonetool::h1::ASSET_TYPE_XANIMPARTS), asset->name);
+		dumped_anims.insert(name);
+		return true;
+	}
+
+	bool dump_layered(const std::string& name, const xanim_retarget::layered_anim& source)
+	{
+		if (dumped_anims.contains(name))
+		{
+			return true;
+		}
+
+		utils::memory::allocator allocator;
+		const auto new_asset = convert(source.motion, allocator);
+		new_asset->name = allocator.duplicate_string(name);
+		try
+		{
+			if (!xanim_retarget::bake(source, new_asset, allocator))
+			{
+				return false;
+			}
+		}
+		catch (const std::exception& e)
+		{
+			ZONETOOL_WARNING("xanim \"%s\" is not baked: %s", name.data(), e.what());
+			return false;
+		}
+
+		zonetool::h1::xanim_parts::dump(new_asset);
+		add_csv_row(zonetool::h1::type_to_string(zonetool::h1::ASSET_TYPE_XANIMPARTS), new_asset->name);
 		dumped_anims.insert(name);
 		return true;
 	}

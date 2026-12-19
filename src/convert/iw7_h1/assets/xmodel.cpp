@@ -6,6 +6,7 @@
 #include "material.hpp"
 
 #include <h1/assets/xmodel.hpp>
+#include <h1/assets/xsurface.hpp>
 
 namespace zonetool::iw7::converter::h1::xmodel
 {
@@ -68,16 +69,19 @@ namespace zonetool::iw7::converter::h1::xmodel
 			return coll_surfs;
 		}
 
-		unsigned short* make_inv_high_mip_radius(const XModel* asset, utils::memory::allocator& allocator)
+		unsigned short* make_inv_high_mip_radius(const XModel* asset, const std::vector<bool>& drawn, utils::memory::allocator& allocator)
 		{
-			if (asset->invHighMipRadius)
+			const auto inv_radius = half_float::float_to_half(asset->radius > 0.0f ? 1.0f / asset->radius : 1.0f);
+			const auto values = allocator.allocate_array<unsigned short>(drawn.size());
+			auto count = 0;
+			for (auto i = 0u; i < drawn.size(); i++)
 			{
-				return asset->invHighMipRadius;
+				if (drawn[i])
+				{
+					values[count++] = asset->invHighMipRadius ? asset->invHighMipRadius[i] : inv_radius;
+				}
 			}
 
-			const auto inv_radius = half_float::float_to_half(asset->radius > 0.0f ? 1.0f / asset->radius : 1.0f);
-			const auto values = allocator.allocate_array<unsigned short>(asset->numsurfs);
-			std::fill_n(values, asset->numsurfs, inv_radius);
 			return values;
 		}
 
@@ -109,21 +113,54 @@ namespace zonetool::iw7::converter::h1::xmodel
 			return surf_count;
 		}
 
-		void dump_lod_surfs(const XModel* asset)
+		std::vector<bool> get_drawn_surfs(const XModel* asset, const int lod_count)
+		{
+			std::vector<bool> drawn(get_surf_count(asset, lod_count), true);
+			for (auto i = 0; asset->materialHandles && i < lod_count; i++)
+			{
+				const auto& lod = asset->lodInfo[i];
+				auto drawn_count = 0;
+				for (auto j = lod.surfIndex; j < lod.surfIndex + lod.numsurfs; j++)
+				{
+					const auto* material = asset->materialHandles[j];
+					drawn[j] = !material || material::has_h1_techset(material->name);
+					drawn_count += drawn[j];
+				}
+
+				for (auto j = lod.surfIndex; j < lod.surfIndex + lod.numsurfs; j++)
+				{
+					if (!drawn_count)
+					{
+						drawn[j] = true;
+					}
+					else if (!drawn[j])
+					{
+						ZONETOOL_WARNING("XModel \"%s\": surface %d with material \"%s\" has no H1 techset and is removed", asset->name, j, asset->materialHandles[j]->name);
+					}
+				}
+			}
+
+			return drawn;
+		}
+
+		void dump_lod_surfs(const XModel* asset, const std::vector<bool>& drawn)
 		{
 			auto vertex_lighting_index = 0u;
 			for (auto i = 0; i < get_lod_count(asset); i++)
 			{
-				const auto* surfs = asset->lodInfo[i].modelSurfs;
-				xsurface::dump(surfs, vertex_lighting_index);
+				const auto& lod = asset->lodInfo[i];
+				const auto* surfs = lod.modelSurfs;
+				std::vector<bool> lod_drawn(surfs->numsurfs, true);
+				std::copy_n(drawn.begin() + lod.surfIndex, std::min<int>(lod.numsurfs, surfs->numsurfs), lod_drawn.begin());
+				xsurface::dump(surfs, vertex_lighting_index, lod_drawn);
 				for (auto j = 0; j < surfs->numsurfs; j++)
 				{
-					vertex_lighting_index += surfs->surfs[j].vertCount;
+					vertex_lighting_index += lod_drawn[j] ? surfs->surfs[j].vertCount : 0;
 				}
 			}
 		}
 
-		target::XModel* convert(const XModel* asset, utils::memory::allocator& allocator)
+		target::XModel* convert(const XModel* asset, const std::vector<bool>& drawn, utils::memory::allocator& allocator)
 		{
 			const auto bone_count = asset->numBones + asset->numClientBones;
 			const auto lod_count = get_lod_count(asset);
@@ -142,7 +179,7 @@ namespace zonetool::iw7::converter::h1::xmodel
 			new_asset->name = asset->name;
 			new_asset->numBones = static_cast<unsigned char>(bone_count);
 			new_asset->numRootBones = asset->numRootBones;
-			new_asset->numsurfs = static_cast<unsigned char>(get_surf_count(asset, lod_count));
+			new_asset->numsurfs = static_cast<unsigned char>(std::count(drawn.begin(), drawn.end(), true));
 			new_asset->numReactiveMotionParts = asset->numReactiveMotionParts;
 			new_asset->lodRampType = is_skinned(asset) ? target::XMODEL_LOD_RAMP_SKINNED : target::XMODEL_LOD_RAMP_RIGID;
 			new_asset->scale = asset->scale;
@@ -159,19 +196,25 @@ namespace zonetool::iw7::converter::h1::xmodel
 			new_asset->reactiveMotionLOD = asset->numReactiveMotionParts ? 6 : 0;
 
 			new_asset->materialHandles = allocator.allocate_array<target::Material*>(new_asset->numsurfs);
-			for (auto i = 0; i < new_asset->numsurfs; i++)
+			auto surf_index = 0;
+			for (auto i = 0u; i < drawn.size(); i++)
 			{
-				const auto material = asset->materialHandles ? asset->materialHandles[i] : nullptr;
-				new_asset->materialHandles[i] = make_stub<target::Material>(material ? material->name : "$default", allocator);
+				if (drawn[i])
+				{
+					const auto material = asset->materialHandles ? asset->materialHandles[i] : nullptr;
+					new_asset->materialHandles[surf_index++] = make_stub<target::Material>(material ? material->name : "$default", allocator);
+				}
 			}
 
+			surf_index = 0;
 			for (auto i = 0; i < lod_count; i++)
 			{
 				const auto& lod = asset->lodInfo[i];
 				auto& new_lod = new_asset->lodInfo[i];
 				new_lod.dist = lod.dist;
-				new_lod.numsurfs = lod.numsurfs;
-				new_lod.surfIndex = lod.surfIndex;
+				new_lod.numsurfs = static_cast<unsigned short>(std::count(drawn.begin() + lod.surfIndex, drawn.begin() + lod.surfIndex + lod.numsurfs, true));
+				new_lod.surfIndex = static_cast<unsigned short>(surf_index);
+				surf_index += new_lod.numsurfs;
 				std::memcpy(new_lod.partBits, lod.partBits, sizeof(new_lod.partBits));
 				new_lod.modelSurfs = make_stub<target::XModelSurfs>(lod.modelSurfs->name, allocator);
 			}
@@ -186,7 +229,7 @@ namespace zonetool::iw7::converter::h1::xmodel
 			new_asset->boneInfo = reinterpret_cast<target::XBoneInfo*>(asset->boneInfo);
 			new_asset->radius = asset->radius;
 			std::memcpy(&new_asset->bounds, &asset->bounds, sizeof(new_asset->bounds));
-			new_asset->invHighMipRadius = make_inv_high_mip_radius(asset, allocator);
+			new_asset->invHighMipRadius = make_inv_high_mip_radius(asset, drawn, allocator);
 			new_asset->memUsage = asset->memUsage;
 
 			return new_asset;
@@ -212,17 +255,18 @@ namespace zonetool::iw7::converter::h1::xmodel
 		}
 
 		dumped_models.insert(asset->name);
+		const auto drawn = get_drawn_surfs(asset, lod_count);
 		for (auto i = 0; asset->materialHandles && i < get_surf_count(asset, lod_count); i++)
 		{
-			if (asset->materialHandles[i])
+			if (asset->materialHandles[i] && drawn[i])
 			{
 				material::dump_used(asset->materialHandles[i]->name);
 			}
 		}
 
-		dump_lod_surfs(asset);
+		dump_lod_surfs(asset, drawn);
 		utils::memory::allocator allocator;
-		if (const auto converted = convert(asset, allocator))
+		if (const auto converted = convert(asset, drawn, allocator))
 		{
 			target::xmodel::dump(converted);
 			add_csv_row("xmodel", asset->name);
@@ -248,5 +292,92 @@ namespace zonetool::iw7::converter::h1::xmodel
 	bool is_dumped(const std::string& name)
 	{
 		return dumped_models.contains(name);
+	}
+	void dump_reticle(const std::string& name, const scr_string_t bone_name, const std::string& material, const float half_size, const float lod_dist)
+	{
+		if (!dumped_models.insert(name).second)
+		{
+			return;
+		}
+
+		utils::memory::allocator allocator;
+		const auto surfs_name = allocator.duplicate_string(name + "_lod0");
+		const float corners[4][2]{{-half_size, -half_size}, {-half_size, half_size}, {half_size, half_size}, {half_size, -half_size}};
+
+		auto* surface = allocator.allocate<target::XSurface>();
+		surface->vertCount = 4;
+		surface->triCount = 2;
+		surface->verts0.packedVerts0 = allocator.allocate_array<target::GfxPackedVertex>(4);
+		surface->unknown0 = allocator.allocate_array<target::UnknownXSurface0>(4);
+		surface->blendVertsTable = allocator.allocate_array<target::BlendVertsUnknown>(4);
+		for (auto i = 0; i < 4; i++)
+		{
+			float normal[3]{-1.0f, 0.0f, 0.0f};
+			float tangent[3]{0.0f, 1.0f, 0.0f};
+			float tex_coord[2]{0.5f + 0.5f * corners[i][0] / half_size, 0.5f + 0.5f * corners[i][1] / half_size};
+
+			auto& vertex = surface->verts0.packedVerts0[i];
+			vertex.xyz[1] = corners[i][0];
+			vertex.xyz[2] = corners[i][1];
+			vertex.binormalSign = 1.0f;
+			vertex.color.packed = 0xFFFFFFFF;
+			vertex.texCoord.packed = PackedVec::Vec2PackTexCoords(tex_coord);
+			vertex.normal.packed = PackedVec::Vec3PackUnitVec_H1(normal);
+			vertex.tangent.packed = PackedVec::Vec3PackUnitVec_H1(tangent);
+
+			std::memcpy(surface->unknown0[i].xyz, vertex.xyz, sizeof(vertex.xyz));
+			surface->unknown0[i].normal.packed = vertex.normal.packed;
+		}
+
+		surface->triIndices = allocator.allocate_array<target::Face>(2);
+		surface->triIndices[0] = {0, 1, 2};
+		surface->triIndices[1] = {0, 2, 3};
+		surface->triIndices2 = allocator.allocate_array<target::Face>(2);
+		std::memcpy(surface->triIndices2, surface->triIndices, 2 * sizeof(target::Face));
+
+		surface->rigidVertListCount = 1;
+		surface->rigidVertLists = allocator.allocate<target::XRigidVertList>();
+		surface->rigidVertLists->vertCount = 4;
+		surface->rigidVertLists->triCount = 2;
+		surface->partBits[0] = static_cast<int>(0x80000000);
+
+		auto* surfs = allocator.allocate<target::XModelSurfs>();
+		surfs->name = surfs_name;
+		surfs->surfs = surface;
+		surfs->numsurfs = 1;
+		surfs->partBits[0] = surface->partBits[0];
+		target::xsurface::dump(surfs);
+
+		const auto radius = half_size * std::sqrt(2.0f);
+		auto* model = allocator.allocate<target::XModel>();
+		model->name = allocator.duplicate_string(name);
+		model->numBones = 1;
+		model->numRootBones = 1;
+		model->numsurfs = 1;
+		model->lodRampType = target::XMODEL_LOD_RAMP_RIGID;
+		model->scale = 1.0f;
+		model->boneNames = allocator.allocate<target::scr_string_t>();
+		*model->boneNames = static_cast<target::scr_string_t>(bone_name);
+		model->partClassification = allocator.allocate<unsigned char>();
+		model->baseMat = allocator.allocate<target::DObjAnimMat>();
+		model->baseMat->quat[3] = 1.0f;
+		model->baseMat->transWeight = 2.0f;
+		model->materialHandles = allocator.allocate_array<target::Material*>(1);
+		model->materialHandles[0] = make_stub<target::Material>(material.data(), allocator);
+		model->lodInfo[0].dist = lod_dist;
+		model->lodInfo[0].numsurfs = 1;
+		model->lodInfo[0].modelSurfs = make_stub<target::XModelSurfs>(surfs_name, allocator);
+		model->lodInfo[0].partBits[0] = surface->partBits[0];
+		model->numLods = 1;
+		model->boneInfo = allocator.allocate<target::XBoneInfo>();
+		model->boneInfo->bounds.halfSize[1] = half_size;
+		model->boneInfo->bounds.halfSize[2] = half_size;
+		model->boneInfo->radiusSquared = radius * radius;
+		model->radius = radius;
+		model->bounds = model->boneInfo->bounds;
+		model->invHighMipRadius = allocator.allocate<unsigned short>();
+		*model->invHighMipRadius = half_float::float_to_half(1.0f / radius);
+		target::xmodel::dump(model);
+		add_csv_row("xmodel", name);
 	}
 }

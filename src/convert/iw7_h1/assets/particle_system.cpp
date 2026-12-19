@@ -275,17 +275,27 @@ namespace zonetool::iw7::converter::h1::particle_system
 			const auto atlas = source.find(PARTICLE_MODULE_INIT_ATLAS, &ParticleModuleTypeDef::initAtlas);
 			const auto list = visual_list(source, elem->elemType);
 			elem->atlas.entryCount = 1; // divisor (0x1402DA8C0)
-			if (!atlas || !is_sprite(elem->elemType) || !list || !list->numAssets || !list->assetList[0].material)
+			if (!is_sprite(elem->elemType) || !list || !list->numAssets || !list->assetList[0].material)
 			{
 				return;
 			}
 
-			const auto material = list->assetList[0].material;
+			const auto* material = list->assetList[0].material;
+			if (const auto* loaded = static_cast<const Material*>(db_find_asset(ASSET_TYPE_MATERIAL, material->name)))
+			{
+				material = loaded;
+			}
+
 			const auto columns = std::max<int>(material->info.textureAtlasColumnCount, 1);
 			const auto rows = std::max<int>(material->info.textureAtlasRowCount, 1);
 			elem->atlas.entryCount = static_cast<short>(columns * rows);
 			elem->atlas.colIndexBits = static_cast<unsigned char>(std::bit_width(static_cast<unsigned int>(columns - 1)));
 			elem->atlas.rowIndexBits = static_cast<unsigned char>(std::bit_width(static_cast<unsigned int>(rows - 1)));
+			if (!atlas)
+			{
+				return;
+			}
+
 			elem->atlas.fps = static_cast<unsigned char>(std::clamp(atlas->m_playRate, 0, 255));
 			elem->atlas.index = static_cast<unsigned char>(std::clamp(atlas->m_startFrame, 0, 255));
 			elem->atlas.behavior = atlas->m_randomIndex ? 1 : 0; // FX_ATLAS_START_RANDOM

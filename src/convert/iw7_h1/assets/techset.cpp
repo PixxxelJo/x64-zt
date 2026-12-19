@@ -457,6 +457,8 @@ namespace zonetool::iw7::converter::h1
 				{"mo", "m"},
 				{"mop", "m"},
 				{"mopw", "m"},
+				{"m2o", "m"},
+				{"m2op", "m"},
 				{"m2opw", "m"},
 				{"mso", "m"},
 				{"mc", "mc"},
@@ -572,7 +574,8 @@ namespace zonetool::iw7::converter::h1
 				}
 
 				std::string prefix;
-				if (tokens.front() != "particle" && tokens.front() != "unlit")
+				const auto is_bare_effect = tokens.front() == "effect" || tokens.front() == "effectunlit";
+				if (tokens.front() != "particle" && tokens.front() != "unlit" && !is_bare_effect)
 				{
 					prefix = tokens.front();
 					tokens.erase(tokens.begin());
@@ -602,8 +605,12 @@ namespace zonetool::iw7::converter::h1
 				else if (const auto model = iw7_model_prefixes.find(prefix); model != iw7_model_prefixes.end())
 				{
 					result.prefix = model->second;
+					if (result.kind == "l" && std::ranges::find(tokens, "vm") != tokens.end())
+					{
+						result.features.insert("lmpb"); // stock h1 view weapons
+					}
 				}
-				else if (prefix == "eq" || prefix == "el")
+				else if (prefix == "eq" || prefix == "el" || is_bare_effect)
 				{
 					result.prefix = "";
 					if (result.kind == "effectunlit")
@@ -625,7 +632,7 @@ namespace zonetool::iw7::converter::h1
 				}
 
 				auto mode = "r"s;
-				const auto is_effect = prefix == "eq" || prefix == "el";
+				const auto is_effect = prefix == "eq" || prefix == "el" || is_bare_effect;
 				const auto is_model_unlit_ct = result.kind == "unlit" && (result.prefix == "m" || result.prefix == "mc")
 					&& std::ranges::find(tokens, "ct") != tokens.end()
 					&& std::ranges::find(tokens, "nofog") == tokens.end()
@@ -804,7 +811,7 @@ namespace zonetool::iw7::converter::h1
 						continue;
 					}
 
-					if (is_model && candidate.features.contains("lmpb"))
+					if (is_model && candidate.features.contains("lmpb") && !source.features.contains("lmpb"))
 					{
 						continue;
 					}
@@ -885,6 +892,13 @@ namespace zonetool::iw7::converter::h1
 		void set_h1_folder(const std::filesystem::path& folder)
 		{
 			h1_folder = folder;
+		}
+
+		void read_h1_zone(const std::string& zone_name, const std::function<void(const target::loaded_zone&)>& callback)
+		{
+			auto previous_files = game_files::exchange(open_h1_files());
+			const auto _ = gsl::finally([&previous_files] { game_files::set(std::move(previous_files)); });
+			with_h1_zone(zone_name, callback);
 		}
 
 		std::optional<std::string> read_h1_rawfile(const std::string& zone_name, const std::string& name)

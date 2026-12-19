@@ -297,7 +297,7 @@ namespace zonetool::iw9::converter::jup::gfxworld
 				const auto converted = allocator.allocate<target::GfxLightGridChunk>();
 				std::memcpy(converted, chunk, offsetof(GfxLightGridChunk, buffer));
 				converted->buffer = convert_compressed_buffer(chunk->buffer, owner);
-				converted->unknown78 = chunk->unknown88;
+				converted->probeData = chunk->unknown88;
 				std::memcpy(converted->unknown80, chunk->unknown90, sizeof(converted->unknown80));
 				result->chunks[i] = converted;
 			}

@@ -267,8 +267,10 @@ namespace zonetool::iw7::converter::h1::sound
 		{
 			auto* file = allocator.allocate<target::SoundFile>();
 			file->type = target::SAT_LOADED;
+			file->u.loadSnd = make_stub<target::LoadedSound>("null", allocator);
 			if (!alias.assetFileName || !*alias.assetFileName)
 			{
+				add_csv_row("loaded_sound", "null", true);
 				return file;
 			}
 
@@ -279,6 +281,7 @@ namespace zonetool::iw7::converter::h1::sound
 				if (!data)
 				{
 					ZONETOOL_WARNING("%s: the audio \"%s\" is missing or not FLAC", alias.aliasName, alias.assetFileName);
+					add_csv_row("loaded_sound", "null", true);
 					return file;
 				}
 
@@ -320,7 +323,6 @@ namespace zonetool::iw7::converter::h1::sound
 			result.playbackPercentage = 100;
 			result.probability = alias.probability;
 			result.variationType = 4;
-			result.sequence = alias.sequence;
 			result.lfePercentage = alias.lfePercentage;
 			result.centerPercentage = alias.centerPercentage;
 			result.startDelay = alias.startDelay;
@@ -378,7 +380,7 @@ namespace zonetool::iw7::converter::h1::sound
 		banks.emplace_back(asset);
 	}
 
-	bool dump_used(const std::string& name)
+	bool dump_used(const std::string& name, const voice_limit* limit)
 	{
 		if (name.empty() || dumped_sounds.contains(name))
 		{
@@ -402,6 +404,14 @@ namespace zonetool::iw7::converter::h1::sound
 		for (auto i = 0; i < result.count; i++)
 		{
 			convert_alias(list->head[i], result.head[i], allocator);
+			result.head[i].sequence = i + 1;
+			if (limit)
+			{
+				result.head[i].polyCount = limit->poly_count;
+				result.head[i].polyGlobalCount = limit->poly_global_count;
+				result.head[i].polyGlobalType = limit->poly_global_type;
+				result.head[i].priority = limit->priority;
+			}
 		}
 
 		target::sound::dump(&result);
@@ -411,7 +421,16 @@ namespace zonetool::iw7::converter::h1::sound
 		{
 			if (list->head[i].secondaryAliasName && *list->head[i].secondaryAliasName)
 			{
-				dump_used(list->head[i].secondaryAliasName);
+				if (limit)
+				{
+					const voice_limit secondary_limit{limit->poly_count, limit->poly_global_count, limit->poly_global_type, limit->secondary_priority,
+						limit->secondary_priority};
+					dump_used(list->head[i].secondaryAliasName, &secondary_limit);
+				}
+				else
+				{
+					dump_used(list->head[i].secondaryAliasName);
+				}
 			}
 		}
 

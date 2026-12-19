@@ -778,6 +778,12 @@ namespace zonetool::iw7
 		XAnimDeltaPartQuat* quat;
 	};
 
+	enum XAnimAssetType : std::uint8_t
+	{
+		XANIM_ASSET_TYPE_ABSOLUTE = 1,
+		XANIM_ASSET_TYPE_ADDITIVE = 6,
+	};
+
 	enum XAnimPartsFlags
 	{
 		ANIM_LOOP = 0x1,
@@ -7488,10 +7494,10 @@ namespace zonetool::iw7
 		WEAP_ANIM_ADDITIVE_WALK = 31,
 		WEAP_ANIM_ADDITIVE_WALK_GESTURE_1 = 32,
 		WEAP_ANIM_ADDITIVE_WALK_GESTURE_2 = 33,
-		WEAP_ANIM_ADDITIVE_SPRINT_ROOT = 34,
-		WEAP_ANIM_ADDITIVE_SPRINT_IN = 35,
-		WEAP_ANIM_ADDITIVE_SPRINT_LOOP = 36,
-		WEAP_ANIM_ADDITIVE_SUPER_SPRINT_LOOP = 37,
+		WEAP_ANIM_UNKNOWN_34 = 34,
+		WEAP_ANIM_ADDITIVE_SPRINT_ROOT = 35,
+		WEAP_ANIM_ADDITIVE_SPRINT_IN = 36, // sub_1407167B0
+		WEAP_ANIM_ADDITIVE_SPRINT_LOOP = 37,
 		WEAP_ANIM_ADDITIVE_SPRINT_OUT = 38,
 		WEAP_ANIM_ADDITIVE_SPRINT_OFFSET_ROOT = 39,
 		WEAP_ANIM_ADDITIVE_SPRINT_OFFSET = 40,
@@ -9125,6 +9131,7 @@ namespace zonetool::iw7
 	assert_offsetof(WeaponDef, szXAnims, 448);
 	assert_offsetof(WeaponDef, szModeName, 496);
 	assert_offsetof(WeaponDef, notetrackFXMapTagValues, 536);
+	assert_offsetof(WeaponDef, weapClass, 564);
 	assert_offsetof(WeaponDef, reticleOnePiece, 888);
 	assert_offsetof(WeaponDef, hudIcon, 1112);
 	assert_offsetof(WeaponDef, szAmmoName, 1176);

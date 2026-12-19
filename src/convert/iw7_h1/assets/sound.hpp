@@ -3,7 +3,16 @@
 namespace zonetool::iw7::converter::h1::sound
 {
 	void add_bank(SndBank* asset);
-	bool dump_used(const std::string& name);
+	struct voice_limit
+	{
+		short poly_count;
+		short poly_global_count;
+		char poly_global_type;
+		unsigned char priority;
+		unsigned char secondary_priority;
+	};
+
+	bool dump_used(const std::string& name, const voice_limit* limit = nullptr);
 	std::optional<std::string> map_ambience();
 	void finish();
 }

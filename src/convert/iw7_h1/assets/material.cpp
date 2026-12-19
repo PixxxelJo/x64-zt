@@ -17,6 +17,9 @@ namespace zonetool::iw7::converter::h1::material
 		std::vector<Material*> pending_materials;
 		std::unordered_map<std::string, Material*> pending_by_name;
 
+		std::unordered_map<std::string, custom_material> custom_materials;
+		std::unordered_map<std::string, std::optional<std::string>> selected_techsets;
+
 		std::uint32_t texture_name_hash(const std::string_view name)
 		{
 			std::uint32_t hash = 0;
@@ -110,6 +113,30 @@ namespace zonetool::iw7::converter::h1::material
 			}
 
 			return {};
+		}
+
+		std::optional<std::string> select_techset(const Material* asset)
+		{
+			const std::string_view mat_name = asset->name ? asset->name : "";
+			if (mat_name == "w/greenhouse_glass_refractive_fn_01_privacy")
+			{
+				return "distortion_shade_legacydst_blurdst_dat";
+			}
+
+			if (const auto ocean_ts = ocean_techset(mat_name))
+			{
+				return ocean_ts;
+			}
+
+			const std::string iw7_techset = asset->techniqueSet->name;
+			auto [entry, inserted] = selected_techsets.try_emplace(iw7_techset);
+			if (inserted)
+			{
+				entry->second = techset::select(iw7_techset);
+				ZONETOOL_INFO("techset %s -> %s", iw7_techset.data(), entry->second ? entry->second->data() : "(none)");
+			}
+
+			return entry->second;
 		}
 
 		std::array<float, 3> get_sky_rotation_angles()
@@ -395,14 +422,29 @@ namespace zonetool::iw7::converter::h1::material
 		dump(asset);
 	}
 
+	bool has_h1_techset(const std::string& name)
+	{
+		const auto asset = static_cast<Material*>(db_find_asset(ASSET_TYPE_MATERIAL, name));
+		return !asset || !asset->techniqueSet || !asset->techniqueSet->name || select_techset(asset).has_value();
+	}
+
+	void dump_custom(const std::string& name, const std::string& techset, const std::function<void(target::Material*, utils::memory::allocator&)>& fill)
+	{
+		custom_materials.insert_or_assign(name, custom_material{techset, fill});
+	}
+
 	void finish()
 	{
-		if (pending_materials.empty())
+		if (pending_materials.empty() && custom_materials.empty())
 		{
 			return;
 		}
 
-		std::unordered_map<std::string, std::optional<std::string>> selected;
+		for (const auto& [name, custom] : custom_materials)
+		{
+			techset::use(custom.techset, name, {});
+		}
+
 		for (const auto* asset : pending_materials)
 		{
 			if (!asset->techniqueSet || !asset->techniqueSet->name)
@@ -411,40 +453,35 @@ namespace zonetool::iw7::converter::h1::material
 				continue;
 			}
 
-			const std::string_view mat_name = asset->name ? asset->name : "";
-			if (mat_name == "w/greenhouse_glass_refractive_fn_01_privacy")
+			const auto h1_techset = select_techset(asset);
+			if (!h1_techset)
 			{
-				techset::use("distortion_shade_legacydst_blurdst_dat", asset->name, {});
+				ZONETOOL_WARNING("Material \"%s\" has no H1 techset for \"%s\"", asset->name, asset->techniqueSet->name);
 				continue;
 			}
 
-			if (const auto ocean_ts = ocean_techset(mat_name))
+			if (std::string_view(asset->name) != "w/greenhouse_glass_refractive_fn_01_privacy")
 			{
 				prepare_textures(asset);
-				techset::use(*ocean_ts, asset->name, {});
-				continue;
 			}
 
-			const std::string iw7_techset = asset->techniqueSet->name;
-			auto [entry, inserted] = selected.try_emplace(iw7_techset);
-			if (inserted)
-			{
-				entry->second = techset::select(iw7_techset);
-				ZONETOOL_INFO("techset %s -> %s", iw7_techset.data(), entry->second ? entry->second->data() : "(none)");
-			}
-
-			if (!entry->second)
-			{
-				ZONETOOL_WARNING("Material \"%s\" has no H1 techset for \"%s\"", asset->name, iw7_techset.data());
-				continue;
-			}
-
-			prepare_textures(asset);
-			techset::use(*entry->second, asset->name, {});
+			techset::use(*h1_techset, asset->name, {});
 		}
 
 		techset::dump_used([](const std::string& name, const target::Material* stock)
 		{
+			if (const auto custom = custom_materials.find(name); custom != custom_materials.end())
+			{
+				utils::memory::allocator allocator;
+				auto* material = allocator.allocate<target::Material>();
+				*material = *stock;
+				material->info.name = allocator.duplicate_string(name);
+				custom->second.fill(material, allocator);
+				target::material::dump(material);
+				add_csv_row("material", name);
+				return;
+			}
+
 			convert(pending_by_name.at(name), stock);
 		});
 
@@ -457,6 +494,8 @@ namespace zonetool::iw7::converter::h1::material
 
 		pending_materials.clear();
 		pending_by_name.clear();
+		custom_materials.clear();
+		selected_techsets.clear();
 		material_images.clear();
 	}
 

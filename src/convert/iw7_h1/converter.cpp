@@ -198,6 +198,9 @@ namespace zonetool::convert::iw7_h1
 			case source::ASSET_TYPE_GFXWORLD_TRANSIENT_ZONE:
 				target::gfxworld::add_transient_zone(header_as<source::GfxWorldTransientZone>(header));
 				break;
+			case source::ASSET_TYPE_WEAPON:
+				target::weapon::dump(header_as<source::WeaponCompleteDef>(header));
+				break;
 			default:
 				break;
 			}
@@ -277,14 +280,19 @@ namespace zonetool::convert::iw7_h1
 				return {};
 			}
 
-			std::vector<std::string> zones{"code_post_gfx", "global_core_mp", "techsets_global_core_mp", "techsets_common", "common",
+			std::vector<std::string> zones{"code_post_gfx", "global_core_mp", "techsets_global_core_mp", "global_mp", "techsets_common", "common",
 				"common_core_mp", "techsets_common_core_mp", "common_mp"};
 			if (!zone_name.starts_with("techsets_"))
 			{
 				zones.emplace_back("techsets_" + zone_name);
 			}
 
-			if (zone_name.starts_with("mp_"))
+			const std::string view_prefix = "mp_weapon_view_";
+			if (zone_name.starts_with(view_prefix))
+			{
+				zones.emplace_back("mp_weapon_world_" + zone_name.substr(view_prefix.size()));
+			}
+			else if (zone_name.starts_with("mp_"))
 			{
 				zones.emplace_back(zone_name + "_load");
 				zones.emplace_back("ui");
