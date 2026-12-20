@@ -1422,7 +1422,11 @@ namespace zonetool::xfile
 
 			std::memcpy(header.magic, format.unsigned_magic.data(), sizeof(header.magic));
 			header.header_version = format.version;
-			header.xfile_version = expected_xfile_version<Header>(header.transient_file_type);
+			if (!header.xfile_version)
+			{
+				header.xfile_version = expected_xfile_version<Header>(header.transient_file_type);
+			}
+
 			header.dash_compress_build = 0;
 			header.dash_encrypt_build = 0;
 			header.resident_part_size = static_cast<std::uint32_t>(resident.size());

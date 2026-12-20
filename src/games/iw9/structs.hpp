@@ -9,6 +9,11 @@ namespace zonetool::iw9
 
 	typedef std::int32_t scr_string_t;
 
+	enum XFileVersion : std::uint32_t
+	{
+		XFILE_VERSION_125 = 0x20E6,
+	};
+
 	struct XHash
 	{
 		std::uint64_t value;

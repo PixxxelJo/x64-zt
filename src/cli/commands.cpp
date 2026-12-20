@@ -37,6 +37,7 @@ namespace zonetool::cli
 			option{"-more_memory", "doubles zone memory limit"},
 			option{"-keep_mp_traverse_nodes", "keeps invalid mp traverse nodes in aipaths (h2)"},
 			option{"-uncompressed", "writes zone without compression (iw8)"},
+			option{"-xfile_version <hex>", "writes this xfile version, for example 2104 for 1.41 (iw9)"},
 		};
 	}
 

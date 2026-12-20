@@ -31,7 +31,7 @@ The `v2` branch is a standalone rewrite of x64-zt with the assistance of AI to h
 | `iw6` | Ghosts | `docs/IW6_SUPPORT.md` |
 | `iw7` | Infinite Warfare | `docs/IW7_IW8_MAP_PORT.md` |
 | `iw8` | Modern Warfare 2019 1.20 and 1.64.5-1.69 | `docs/IW8_SUPPORT.md`, `docs/IW8_IN_IW7_FOCUS.md`, `docs/IW8_167_SUPPORT.md` |
-| `iw9` | Modern Warfare II 1.25 S6 (partial: cannot build every asset) | `docs/JUP_SUPPORT.md`, `docs/HANDOFF_IW9_MAP_REBUILD.md` |
+| `iw9` | Modern Warfare II 1.25 S6, builds for 1.41 (partial: cannot build every asset) | `docs/JUP_SUPPORT.md`, `docs/HANDOFF_IW9_MAP_REBUILD.md` |
 | `s1` | Advanced Warfare | `docs/S1_SUPPORT.md` |
 | `s2` | WWII | `docs/S2_SUPPORT.md`, `docs/IMPROVE_H1_S2.md` |
 | `s4` | Vanguard 1.14 | `docs/S4_SUPPORT.md`, `docs/S4_TO_IW8_LOCKIN.md` |
@@ -186,6 +186,7 @@ Without a command, `zonetool.exe` opens an interactive console that waits for in
 - Game folder: `-path <folder>`, then `zonetool.json` `paths.<game>`, then the exe folder or the current folder if it has the game exe or `zone/`, then the Steam default folder if it exists.
 - `-target_path <folder>` sets the game folder of the `--target` game. Without it: `zonetool.json` `paths.<game>`, then the Steam default folder.
 - IW8 has no `zone/` folder. x64-zt reads its fastfiles from the CASC storage in `Data/`, applies the `.fp` patch of each zone, and loads `oo2core_*_win64.dll` from the game folder for Oodle. Streamed images come from the `pak_*.xpak` files in CASC. If the game folder has no `Data/` but has `zone/`, x64-zt reads the loose fastfiles in `zone/`, for example a 1.41 install.
+- IW9 `buildzone` writes xfile version 0x20E6 (1.25). `-xfile_version <hex>` sets another version, for example `-xfile_version 2104` for 1.41. Stock zones keep the version of the build that linked them (1.25 ships 0x1E68 to 0x20CB), so a stock zone does not show the version to write.
 - S4 also reads its fastfiles and `pak_*.xpak` files from the CASC storage in `Data/`, and loads Oodle from the game folder. The supported build is the Battle.net 1.14 install.
 - IW8 `verifyzone` of a zone that does not exist prints `not found in CASC storage` and returns exit code 0. Read the log line, not the exit code.
 - IW8 1.64+ sound banks hold Opus audio (format `0x0E`), and 1.20 has no Opus decoder. The dump of a sound bank converts its loaded streamkey and its streamed `.sabs` files (`[patch_]<zone>.sabs`, or `<gameLanguage>_[patch_]<zone>.sabs` for a language bank) to FLAC. It writes the `.sabs` files to `dump/<zone>/soundbank/`. Ship these files with the zones. libopus and libFLAC (`deps/opus`, `deps/flac`) do the conversion.

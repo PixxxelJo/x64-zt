@@ -380,6 +380,8 @@ namespace zonetool::iw9
 		this->m_buffer = nullptr;
 
 		xfile::fastfile file{};
+		const auto xfile_version = utils::flags::get_flag("xfile_version");
+		file.iw9_header.xfile_version = xfile_version ? static_cast<std::uint32_t>(std::stoul(*xfile_version, nullptr, 16)) : XFILE_VERSION_125;
 		file.iw9_header.preload_walk_size = this->m_preload_walk_size;
 		file.is_compressed = !utils::flags::has_flag("uncompressed");
 		file.block_sizes.resize(format.block_count);

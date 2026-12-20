@@ -210,6 +210,7 @@ namespace zonetool::cli
 		result.target_path = take_option(args, "-target_path");
 		result.copy_to = take_option(args, "-copy_to");
 		take_option(args, "-max_image_size");
+		take_option(args, "-xfile_version");
 		take_option(args, "-threads");
 		result.config = config;
 
